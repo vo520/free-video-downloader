@@ -87,6 +87,21 @@
             {{ example.label }}
           </button>
         </div>
+
+        <!-- 批量下载入口 -->
+        <div class="mt-4">
+          <button
+            type="button"
+            @click="emit('batch')"
+            class="inline-flex items-center gap-1.5 text-xs text-text-secondary hover:text-primary transition-colors cursor-pointer"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+            </svg>
+            批量下载（一次最多 10 个链接）
+          </button>
+        </div>
       </div>
     </div>
   </section>
@@ -100,7 +115,7 @@ const props = defineProps({
   compact: Boolean,
   showSlogan: { type: Boolean, default: true },
 })
-const emit = defineEmits(['parse'])
+const emit = defineEmits(['parse', 'batch'])
 
 const url = ref('')
 const placeholder = '粘贴视频链接或分享文案，例如抖音复制的整段文字'

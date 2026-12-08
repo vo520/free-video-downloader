@@ -1,6 +1,7 @@
 import os
 import logging
 import sqlite3
+import uuid
 from datetime import datetime, timezone
 from contextlib import contextmanager
 from zoneinfo import ZoneInfo
@@ -115,6 +116,26 @@ def init_db():
                 updated_at TEXT DEFAULT (datetime('now')),
                 FOREIGN KEY (user_id) REFERENCES users(id)
             );
+
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
+            CREATE TABLE IF NOT EXISTS shares (
+                id TEXT PRIMARY KEY,
+                user_id INTEGER,
+                url TEXT NOT NULL,
+                title TEXT,
+                summary TEXT NOT NULL,
+                mindmap TEXT,
+                created_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            );
         """)
         # 老库补列必须先于建索引，否则索引引用的新列在老表上不存在会直接报错
         _ensure_columns(conn)
@@ -123,6 +144,7 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
             CREATE INDEX IF NOT EXISTS idx_orders_order_no ON orders(order_no);
             CREATE INDEX IF NOT EXISTS idx_orders_stripe_session_id ON orders(stripe_session_id);
+            CREATE INDEX IF NOT EXISTS idx_history_user_id ON history(user_id, id DESC);
         """)
 
 
@@ -158,6 +180,11 @@ def _is_vip_active(user: sqlite3.Row) -> bool:
         return False
     expire = parse_iso_datetime(user["vip_expire_at"])
     return expire is not None and expire > datetime.now(timezone.utc)
+
+
+def is_vip_active(user) -> bool:
+    """对外暴露的 VIP 判定：is_vip 为真且未过期，供接口层做权益校验"""
+    return _is_vip_active(user)
 
 
 def reserve_summary_usage(user_id: int) -> tuple[bool, int]:
@@ -386,3 +413,74 @@ def get_user_orders(user_id: int, limit: int = 50, offset: int = 0) -> list[dict
             (user_id, limit, offset),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+_HISTORY_KINDS = ("summary", "translate", "download")
+_HISTORY_MAX_PER_USER = 200
+
+
+def add_history(user_id: int, kind: str, url: str, title: str = "") -> None:
+    """记录一次总结/下载；同一用户同一链接同类型只保留最新一条，并限制总条数"""
+    if kind not in _HISTORY_KINDS:
+        return
+    with get_db() as conn:
+        conn.execute(
+            "DELETE FROM history WHERE user_id = ? AND kind = ? AND url = ?",
+            (user_id, kind, url),
+        )
+        conn.execute(
+            "INSERT INTO history (user_id, kind, url, title) VALUES (?, ?, ?, ?)",
+            (user_id, kind, url, (title or "")[:200]),
+        )
+        # 防止历史无限增长：只保留该用户最近的 N 条
+        conn.execute(
+            "DELETE FROM history WHERE user_id = ? AND id NOT IN ("
+            "SELECT id FROM history WHERE user_id = ? ORDER BY id DESC LIMIT ?)",
+            (user_id, user_id, _HISTORY_MAX_PER_USER),
+        )
+
+
+def list_history(user_id: int, kind: str = "", limit: int = 20, offset: int = 0) -> list[dict]:
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
+    query = "SELECT id, kind, url, title, created_at FROM history WHERE user_id = ?"
+    params: list = [user_id]
+    if kind in _HISTORY_KINDS:
+        query += " AND kind = ?"
+        params.append(kind)
+    query += " ORDER BY id DESC LIMIT ? OFFSET ?"
+    params.extend([limit, offset])
+    with get_db() as conn:
+        rows = conn.execute(query, params).fetchall()
+        return [dict(r) for r in rows]
+
+
+def create_share(user_id: int, url: str, title: str, summary: str, mindmap: str = "") -> str:
+    """保存公开分享快照，返回不可猜测的分享 ID"""
+    # 短 ID 用 uuid4 截取，碰撞概率极低，命中时重新生成
+    with get_db() as conn:
+        for _ in range(5):
+            share_id = uuid.uuid4().hex[:12]
+            exists = conn.execute(
+                "SELECT 1 FROM shares WHERE id = ?", (share_id,)
+            ).fetchone()
+            if exists:
+                continue
+            conn.execute(
+                "INSERT INTO shares (id, user_id, url, title, summary, mindmap) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (share_id, user_id, url, (title or "")[:200], summary, mindmap or ""),
+            )
+            return share_id
+    raise RuntimeError("生成分享 ID 失败")
+
+
+def get_share(share_id: str) -> dict | None:
+    if not share_id:
+        return None
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id, url, title, summary, mindmap, created_at FROM shares WHERE id = ?",
+            (share_id,),
+        ).fetchone()
+        return dict(row) if row else None

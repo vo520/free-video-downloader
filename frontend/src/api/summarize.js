@@ -99,7 +99,8 @@ export async function summarizeVideo(url, language = 'zh', callbacks = {}, optio
   const response = await fetch('/api/summarize', {
     method: 'POST',
     headers: authHeaders(),
-    body: JSON.stringify({ url, language }),
+    // title 仅用于服务端历史记录展示
+    body: JSON.stringify({ url, language, title: options.title || '' }),
     signal: options.signal,
   })
 
@@ -107,12 +108,72 @@ export async function summarizeVideo(url, language = 'zh', callbacks = {}, optio
   await handleSSEStream(response, callbacks)
 }
 
-export async function chatWithVideo(url, question, callbacks = {}, options = {}) {
+export async function translateSubtitle(url, targetLanguage = 'zh', options = {}) {
+  const response = await fetch('/api/translate', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      url,
+      target_language: targetLanguage,
+      title: options.title || '',
+    }),
+    signal: options.signal,
+  })
+
+  if (!response.ok) {
+    let detail = ''
+    try {
+      const data = await response.json()
+      detail = data.detail || data.message || ''
+    } catch (e) {
+      // 非 JSON 错误响应
+    }
+    const error = new Error(
+      typeof detail === 'string' && detail
+        ? detail
+        : (detail && detail.message) || `翻译失败: ${response.status}`
+    )
+    error.status = response.status
+    error.needVip = !!(detail && typeof detail === 'object' && detail.need_vip)
+    throw error
+  }
+
+  const data = await response.json()
+  return data.data
+}
+
+export async function createShare(url, title = '') {
+  const response = await fetch('/api/share', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ url, title }),
+  })
+
+  if (!response.ok) {
+    let detail = ''
+    try {
+      const data = await response.json()
+      detail = data.detail || data.message || ''
+    } catch (e) {
+      // 非 JSON 错误响应
+    }
+    const error = new Error(
+      typeof detail === 'string' && detail ? detail : `分享失败: ${response.status}`
+    )
+    error.status = response.status
+    throw error
+  }
+
+  const data = await response.json()
+  return data.data
+}
+
+export async function chatWithVideo(url, question, callbacks = {}, options = {}, history = []) {
   const response = await fetch('/api/chat', {
     method: 'POST',
     headers: authHeaders(),
     // 字幕由服务端缓存/抓取，客户端不再上传，避免接口被当作通用模型代理
-    body: JSON.stringify({ url, question }),
+    body: JSON.stringify({ url, question, history }),
     signal: options.signal,
   })
 

@@ -221,6 +221,8 @@ _DOWNLOAD_SEMAPHORE = asyncio.Semaphore(3)
 _MAX_DOWNLOAD_DIR_BYTES = 4 * 1024 * 1024 * 1024
 # 单次下载在完成前按 2GB 预估占用，把“在途下载”也计入容量判断
 _DOWNLOAD_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
+# 容量被在途下载临时占满时的最长排队等待，避免批量下载直接失败
+_DOWNLOAD_WAIT_SECONDS = 120
 _inflight_download_bytes = 0
 _inflight_lock = threading.Lock()
 
@@ -233,9 +235,10 @@ def _require_same_site(request: Request) -> None:
     if site or dest or mode:
         if site == "cross-site":
             raise HTTPException(status_code=403, detail="禁止跨站调用下载接口")
-        if mode == "no-cors" or dest in {
-            "image", "script", "style", "font", "iframe", "frame", "embed", "object",
-        }:
+        # 附件下载落在隐藏 iframe 里时也是一次导航（dest=iframe、mode=navigate），
+        # 批量下载依赖该通道；只放行同站导航，图片/脚本/字体等隐蔽通道仍然拦截
+        is_navigation = mode == "navigate" and dest in {"document", "iframe", "frame", ""}
+        if not is_navigation:
             raise HTTPException(status_code=403, detail="禁止非导航方式调用下载接口")
         return
 
@@ -271,16 +274,33 @@ async def _prepare_download(url: str, format_id: str) -> tuple[str, str]:
     url = extract_first_url(url)
     await require_public_url(url)
     async with _DOWNLOAD_SEMAPHORE:
-        # 容量检查放进信号量内，并把在途下载与本次预留一起算上，避免超卖
-        used = await run_blocking(_download_dir_size)
-        if used + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES > _MAX_DOWNLOAD_DIR_BYTES:
-            # 触及上限时先清理长时间未更新的残留文件，再复检一次
-            await run_blocking(_purge_stale_downloads)
+        # 容量检查放进信号量内，并把在途下载与本次预留一起算上，避免超卖。
+        # 批量下载会并发打到该接口：容量被在途任务临时占满时排队等待，
+        # 只有确实没有在途任务且残留清理后仍超限，才判定为磁盘满
+        deadline = time.monotonic() + _DOWNLOAD_WAIT_SECONDS
+        while True:
             used = await run_blocking(_download_dir_size)
-        with _inflight_lock:
-            if used + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES > _MAX_DOWNLOAD_DIR_BYTES:
-                raise HTTPException(status_code=503, detail="服务器临时空间不足，请稍后再试")
-            _inflight_download_bytes += _DOWNLOAD_RESERVE_BYTES
+            # 判断与增量必须同一把锁内完成，否则并发请求会在间隙同时通过判断导致超卖
+            with _inflight_lock:
+                if used + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES <= _MAX_DOWNLOAD_DIR_BYTES:
+                    _inflight_download_bytes += _DOWNLOAD_RESERVE_BYTES
+                    break
+                inflight = _inflight_download_bytes
+            if inflight == 0:
+                # 触及上限时先清理长时间未更新的残留文件，再复检一次
+                await run_blocking(_purge_stale_downloads)
+                used = await run_blocking(_download_dir_size)
+                with _inflight_lock:
+                    if used + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES <= _MAX_DOWNLOAD_DIR_BYTES:
+                        _inflight_download_bytes += _DOWNLOAD_RESERVE_BYTES
+                        break
+                    inflight = _inflight_download_bytes
+                if inflight == 0:
+                    # 清理后仍超限且没有在途任务，确认是磁盘真的满了
+                    raise HTTPException(status_code=503, detail="服务器临时空间不足，请稍后再试")
+            if time.monotonic() >= deadline:
+                raise HTTPException(status_code=503, detail="服务器繁忙，请稍后再试")
+            await asyncio.sleep(1.0)
         try:
             if is_douyin_url(url):
                 mode = "audio" if format_id == "douyin_audio" else "video"
@@ -465,10 +485,14 @@ async def proxy_thumbnail(
 from api_summarize import router as summarize_router
 from api_auth import router as auth_router
 from api_payment import router as payment_router
+from api_history import router as history_router
+from api_share import router as share_router
 
 app.include_router(summarize_router)
 app.include_router(auth_router)
 app.include_router(payment_router)
+app.include_router(history_router)
+app.include_router(share_router)
 
 
 if __name__ == "__main__":

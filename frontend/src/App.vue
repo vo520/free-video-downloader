@@ -6,10 +6,12 @@
       @register="showAuthModal('register')"
       @logout="handleLogout"
       @open-vip="handleOpenVip"
+      @open-user-center="userCenterVisible = true"
     />
     <main class="flex-1">
       <HeroSection
         @parse="handleParse"
+        @batch="batchVisible = true"
         :loading="loading"
         :compact="!!videoData"
         :showSlogan="!videoData || demoMode"
@@ -65,7 +67,7 @@
             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
           </svg>
-          <svg v-else class="w-5 h-5 text-orange-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg v-else class="w-5 h-5" :class="paymentToast === 'failed' ? 'text-red-500' : 'text-orange-500'" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z" />
           </svg>
           <span class="font-medium text-sm">{{ paymentToastText }}</span>
@@ -79,15 +81,24 @@
       @close="authModalVisible = false"
       @success="handleAuthSuccess"
     />
+
+    <UserCenterModal
+      :visible="userCenterVisible"
+      :user="currentUser"
+      @close="userCenterVisible = false"
+      @open-vip="userCenterVisible = false; handleOpenVip()"
+      @updated="currentUser = $event"
+      @replay="handleReplayHistory"
+    />
+
+    <BatchDownloadModal :visible="batchVisible" @close="batchVisible = false" />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import AppHeader from './components/AppHeader.vue'
 import HeroSection from './components/HeroSection.vue'
-import VideoResult from './components/VideoResult.vue'
-import VideoSummary from './components/VideoSummary.vue'
 import FeatureSection from './components/FeatureSection.vue'
 import HowToSection from './components/HowToSection.vue'
 import ComparisonSection from './components/ComparisonSection.vue'
@@ -95,9 +106,15 @@ import PricingSection from './components/PricingSection.vue'
 import PlatformSection from './components/PlatformSection.vue'
 import AppFooter from './components/AppFooter.vue'
 import AuthModal from './components/AuthModal.vue'
+import UserCenterModal from './components/UserCenterModal.vue'
+import BatchDownloadModal from './components/BatchDownloadModal.vue'
+// 视频信息与 AI 总结仅在解析成功后挂载，拆成异步块，避免 markmap/marked 等大依赖进入首屏
+const VideoResult = defineAsyncComponent(() => import('./components/VideoResult.vue'))
+const VideoSummary = defineAsyncComponent(() => import('./components/VideoSummary.vue'))
 import { parseVideo } from './api/video.js'
 import { getSavedUser, fetchMe, logout as logoutApi, isLoggedIn } from './api/auth.js'
-import { createCheckoutSession } from './api/payment.js'
+import { createCheckoutSession, getOrders } from './api/payment.js'
+import { addHistory } from './api/history.js'
 
 const demoMode = ref(false)
 let enterCount = 0
@@ -127,38 +144,43 @@ onBeforeUnmount(() => { document.removeEventListener('keydown', onKeyDown) })
 const currentUser = ref(null)
 const authModalVisible = ref(false)
 const authModalMode = ref('login')
+const userCenterVisible = ref(false)
+const batchVisible = ref(false)
 
 function showAuthModal(mode = 'login') {
   authModalMode.value = mode
   authModalVisible.value = true
 }
 
-// 总结面板因未登录/未开通 VIP 中断时置位，成功后只重跑这一次，避免无谓重置
+// 总结面板因未登录中断时置位，登录成功后只重跑这一次，避免无谓重置
 let loginRetryPending = false
-let vipRetryPending = false
 
-function handleNeedLogin() {
-  loginRetryPending = true
+function handleNeedLogin(options) {
+  // 只有总结流程因未登录中断时才在登录后重跑；翻译/问答/分享只需登录，
+  // 若也置位会在登录后重置整个面板并额外消耗一次总结额度
+  loginRetryPending = !!(options && options.retrySummary)
+  // 局部接口已判定登录失效并清理 Token 时，同步复位用户态，避免头部仍显示已登录
+  if (!isLoggedIn()) currentUser.value = null
   showAuthModal('login')
 }
 
 function handleNeedVip() {
-  vipRetryPending = true
   handleOpenVip()
 }
 
 function handleAuthSuccess(user) {
   currentUser.value = user
   // 仅在因未登录导致总结中断时重跑，避免登录后重置用户当前所在的 Tab / 问答记录
-  if (videoData.value && loginRetryPending) {
-    loginRetryPending = false
-    summaryKey.value++
-  }
+  const shouldRetry = loginRetryPending && !!videoData.value
+  loginRetryPending = false
+  if (shouldRetry) summaryKey.value++
 }
 
 function handleLogout() {
   logoutApi()
   currentUser.value = null
+  // 登出后清空中断重试标记，避免下次登录时误触发总结重跑
+  loginRetryPending = false
 }
 
 async function restoreUser() {
@@ -177,6 +199,20 @@ async function restoreUser() {
 
 // ===== VIP 购买 =====
 const vipLoading = ref(false)
+// 支付是整页跳转，跳转前暂存当前视频，支付成功回跳后自动恢复解析与总结
+const VIP_RETURN_KEY = 'vip_return_video'
+
+function takeVipReturnUrl() {
+  try {
+    const raw = sessionStorage.getItem(VIP_RETURN_KEY)
+    sessionStorage.removeItem(VIP_RETURN_KEY)
+    if (!raw) return ''
+    const { url } = JSON.parse(raw)
+    return typeof url === 'string' ? url : ''
+  } catch {
+    return ''
+  }
+}
 
 async function handleOpenVip() {
   if (vipLoading.value) return
@@ -187,6 +223,11 @@ async function handleOpenVip() {
   vipLoading.value = true
   try {
     const { checkout_url } = await createCheckoutSession('monthly')
+    if (videoData.value && currentUrl.value) {
+      try {
+        sessionStorage.setItem(VIP_RETURN_KEY, JSON.stringify({ url: currentUrl.value }))
+      } catch {}
+    }
     window.location.href = checkout_url
   } catch (err) {
     vipLoading.value = false
@@ -201,12 +242,14 @@ const paymentToast = ref(null)
 const paymentToastClass = computed(() => {
   if (paymentToast.value === 'success') return 'bg-green-50 border-green-200 text-green-800'
   if (paymentToast.value === 'processing') return 'bg-blue-50 border-blue-200 text-blue-800'
+  if (paymentToast.value === 'failed') return 'bg-red-50 border-red-200 text-red-800'
   return 'bg-orange-50 border-orange-200 text-orange-800'
 })
 
 const paymentToastText = computed(() => {
   if (paymentToast.value === 'success') return 'VIP 开通成功！已为你激活全部高级功能'
   if (paymentToast.value === 'processing') return '支付成功，正在确认订单...'
+  if (paymentToast.value === 'failed') return '订单支付未完成，请重新尝试开通'
   if (paymentToast.value === 'pending') return '支付已完成，VIP 稍后自动开通，请稍后刷新查看'
   return '支付已取消，你可以随时再次开通'
 })
@@ -214,10 +257,12 @@ const paymentToastText = computed(() => {
 async function checkPaymentResult() {
   const params = new URLSearchParams(window.location.search)
   const payment = params.get('payment')
+  const orderNo = params.get('order_no') || ''
   if (payment !== 'success' && payment !== 'cancel') return
   window.history.replaceState({}, '', window.location.pathname)
 
   if (payment === 'cancel') {
+    sessionStorage.removeItem(VIP_RETURN_KEY)
     paymentToast.value = 'cancel'
     setTimeout(() => { paymentToast.value = null }, 5000)
     return
@@ -229,18 +274,28 @@ async function checkPaymentResult() {
     return
   }
 
-  // Stripe webhook 可能晚于浏览器回跳，轮询几次确认 VIP 是否已到账
+  // Stripe webhook 可能晚于浏览器回跳，轮询本次订单状态确认是否已到账。
+  // 续费用户回跳时 is_vip 本就为 true，只看权益会误报成功，必须优先按 order_no 判断
   for (let i = 0; i < 5; i++) {
     try {
-      const me = await fetchMe()
+      const [me, orders] = await Promise.all([
+        fetchMe(),
+        orderNo ? getOrders() : Promise.resolve(null),
+      ])
       currentUser.value = me
-      if (me?.is_vip) {
+      const order = orders?.find((o) => o.order_no === orderNo)
+      if (order && ['failed', 'expired', 'rejected'].includes(order.status)) {
+        sessionStorage.removeItem(VIP_RETURN_KEY)
+        paymentToast.value = 'failed'
+        setTimeout(() => { paymentToast.value = null }, 6000)
+        return
+      }
+      // 有订单号时以订单状态为准；无订单号（如手动带参访问）退回权益判断
+      if (order ? order.status === 'paid' : !!me?.is_vip) {
         paymentToast.value = 'success'
-        // 仅当此前因额度/VIP 限制中断过总结时才重跑，避免重置当前 Tab
-        if (videoData.value && vipRetryPending) {
-          vipRetryPending = false
-          summaryKey.value++
-        }
+        // 支付成功回跳：恢复购买前正在查看的视频，自动重新解析并生成总结
+        const returnUrl = takeVipReturnUrl()
+        if (returnUrl) handleParse(returnUrl)
         setTimeout(() => { paymentToast.value = null }, 5000)
         return
       }
@@ -293,8 +348,18 @@ async function handleParse(url) {
   }
 }
 
+function handleReplayHistory(url) {
+  if (!url) return
+  userCenterVisible.value = false
+  handleParse(url)
+}
+
 function handleDownload(formatId) {
   if (!formatId) return
+  // 记录下载历史：失败不影响实际下载
+  if (isLoggedIn()) {
+    addHistory('download', currentUrl.value, videoData.value?.title || '').catch(() => {})
+  }
   const params = new URLSearchParams({ url: currentUrl.value, format_id: formatId })
   // 交给浏览器原生下载，避免把整段视频读入前端内存
   const a = document.createElement('a')

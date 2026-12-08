@@ -50,6 +50,38 @@
                 升级 VIP 无限使用
               </button>
             </div>
+
+            <!-- 公开分享 -->
+            <div v-if="summaryText && !loading" class="mt-4 pt-4 border-t border-border-light">
+              <div class="flex items-center gap-3">
+                <button
+                  @click="handleShare"
+                  :disabled="sharing || !!shareUrl"
+                  class="inline-flex items-center gap-1.5 text-xs text-primary hover:text-primary-dark transition-colors cursor-pointer px-2.5 py-1.5 rounded-lg hover:bg-primary-light disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <svg v-if="sharing" class="animate-spin w-3.5 h-3.5" fill="none" viewBox="0 0 24 24">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                  </svg>
+                  <svg v-else class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.684 13.342a3 3 0 000 4.243l-1.79 1.79a3 3 0 004.243-4.243m3.184-4.243a3 3 0 000-4.243l1.79-1.79a3 3 0 10-4.243 4.243m-3.184 4.243l4.243-4.243" />
+                  </svg>
+                  {{ sharing ? '生成分享页…' : (shareUrl ? '已生成分享页' : '分享这篇总结') }}
+                </button>
+                <span v-if="shareError" class="text-xs text-red-500">{{ shareError }}</span>
+              </div>
+              <div v-if="shareUrl" class="mt-2 flex items-center gap-2">
+                <input
+                  :value="shareUrl"
+                  readonly
+                  class="flex-1 min-w-0 h-8 px-3 rounded-lg border border-border bg-bg-section text-xs text-text-secondary focus:outline-none"
+                />
+                <button @click="copyShareUrl" class="flex-shrink-0 text-xs text-primary hover:text-primary-dark cursor-pointer">
+                  {{ shareCopied ? '已复制' : '复制链接' }}
+                </button>
+                <a :href="shareUrl" target="_blank" rel="noopener" class="flex-shrink-0 text-xs text-primary hover:text-primary-dark">打开</a>
+              </div>
+            </div>
           </div>
 
           <!-- 字幕文本 Tab -->
@@ -59,10 +91,34 @@
                 <div class="text-sm text-text-secondary">
                   共 {{ subtitleData.segments.length }} 条字幕
                   <span v-if="subtitleData.language" class="ml-2 px-2 py-0.5 bg-primary-light text-primary rounded-full text-xs">
-                    {{ subtitleData.subtitle_type === 'manual' ? '人工字幕' : '自动字幕' }} · {{ subtitleData.language }}
+                    {{ subtitleLabel }} · {{ subtitleData.language }}
                   </span>
                 </div>
                 <div class="flex items-center gap-3">
+                  <!-- 字幕翻译 -->
+                  <button
+                    v-if="!translatedSegments.length"
+                    @click="handleTranslate"
+                    :disabled="translating || loading"
+                    class="flex items-center gap-1.5 text-xs text-primary hover:text-primary-dark transition-colors cursor-pointer px-2.5 py-1.5 rounded-lg hover:bg-primary-light disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <svg v-if="translating" class="animate-spin w-3.5 h-3.5" fill="none" viewBox="0 0 24 24">
+                      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                      <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <svg v-else class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 5h12M9 3v2m1.048 9.5A18.022 18.022 0 016.412 9m6.088 9h7M11 21l5-10 5 10M12.751 5C11.783 10.77 8.07 15.61 3 18.129" />
+                    </svg>
+                    {{ translating ? '翻译中…' : `翻译成${translateTargetLabel}` }}
+                  </button>
+                  <button
+                    v-else
+                    @click="translatedSegments = []"
+                    class="text-xs text-text-secondary hover:text-primary transition-colors cursor-pointer px-2.5 py-1.5 rounded-lg hover:bg-bg-section"
+                  >
+                    隐藏译文
+                  </button>
+
                   <!-- 下载字幕按钮 -->
                   <div class="relative" ref="subtitleDropdownRef">
                     <button
@@ -111,7 +167,13 @@
                   <span class="flex-shrink-0 text-xs text-primary font-mono pt-0.5 min-w-[60px]">
                     {{ formatTime(seg.start) }}
                   </span>
-                  <span class="text-sm text-text-primary leading-relaxed">{{ seg.text }}</span>
+                  <div class="min-w-0">
+                    <span class="block text-sm text-text-primary leading-relaxed">{{ seg.text }}</span>
+                    <span
+                      v-if="translatedSegments[idx] && translatedSegments[idx].text"
+                      class="block text-sm text-primary/80 leading-relaxed mt-1"
+                    >{{ translatedSegments[idx].text }}</span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -273,12 +335,12 @@
 </template>
 
 <script setup>
-import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { Transformer } from 'markmap-lib'
 import { Markmap } from 'markmap-view'
-import { summarizeVideo, chatWithVideo } from '../api/summarize.js'
+import { summarizeVideo, chatWithVideo, translateSubtitle, createShare } from '../api/summarize.js'
 import { removeToken } from '../api/auth.js'
 
 const props = defineProps({
@@ -320,11 +382,47 @@ const isFullscreen = ref(false)
 // 字幕下载下拉菜单
 const showSubtitleDropdown = ref(false)
 const subtitleDropdownRef = ref(null)
-const subtitleFormats = [
-  { key: 'srt', label: 'SRT 字幕', ext: 'srt' },
-  { key: 'vtt', label: 'VTT 字幕', ext: 'vtt' },
-  { key: 'txt', label: '纯文本', ext: 'txt' },
-]
+
+// 字幕翻译：按原字幕语言自动选择反向目标语言
+const translating = ref(false)
+const translatedSegments = ref([])
+const translatedLang = ref('')
+
+// 公开分享
+const sharing = ref(false)
+const shareUrl = ref('')
+const shareError = ref('')
+const shareCopied = ref(false)
+
+const subtitleLabel = computed(() => {
+  const type = subtitleData.value.subtitle_type
+  if (type === 'manual') return '人工字幕'
+  if (type === 'asr') return '语音转写'
+  return '自动字幕'
+})
+
+const translateTarget = computed(() => {
+  // ASR 返回的语言可能是 chinese/english 这类全称，不能只判断 zh 前缀
+  const lang = (subtitleData.value.language || '').toLowerCase()
+  const isChinese = lang.startsWith('zh') || lang.startsWith('chinese') || lang.startsWith('mandarin')
+  return isChinese ? 'en' : 'zh'
+})
+const translateTargetLabel = computed(() => (translateTarget.value === 'en' ? '英文' : '中文'))
+
+const subtitleFormats = computed(() => {
+  const formats = [
+    { key: 'srt', label: 'SRT 字幕', ext: 'srt' },
+    { key: 'vtt', label: 'VTT 字幕', ext: 'vtt' },
+    { key: 'txt', label: '纯文本', ext: 'txt' },
+  ]
+  if (translatedSegments.value.length) {
+    formats.push(
+      { key: 'trans_srt', label: '译文 SRT', ext: 'srt' },
+      { key: 'trans_vtt', label: '译文 VTT', ext: 'vtt' },
+    )
+  }
+  return formats
+})
 
 // 配置 marked
 marked.setOptions({
@@ -351,6 +449,14 @@ watch(mindmapMarkdown, async (val) => {
     await nextTick()
     renderMindmap(val)
   }
+})
+
+// 思维导图在隐藏标签页内生成时容器尺寸为 0，初次适配会按 0 计算；
+// 切回导图标签后重新 fit，避免图形过小或错位
+watch(activeTab, async (val) => {
+  if (val !== 'mindmap' || !markmapInstance) return
+  await nextTick()
+  markmapInstance.fit()
 })
 
 function renderMarkdown(text) {
@@ -591,26 +697,88 @@ function downloadMindmapSvg() {
   triggerDownload(blob, getSafeFilename() + ' - 思维导图.svg')
 }
 
+// ===== 字幕翻译 =====
+async function handleTranslate() {
+  if (translating.value) return
+  const target = translateTarget.value
+  translating.value = true
+  try {
+    const data = await translateSubtitle(props.videoUrl, target, { title: props.videoTitle })
+    translatedSegments.value = data?.segments || []
+    translatedLang.value = data?.target_language || target
+    if (typeof data?.remaining === 'number' && data.remaining >= 0) {
+      quotaInfo.value = { remaining: data.remaining, limit: data.limit ?? 3 }
+    }
+  } catch (err) {
+    if (err.status === 401) {
+      removeToken()
+      emit('need-login')
+    } else if (err.needVip) {
+      emit('need-vip')
+    } else {
+      alert(err.message || '翻译失败，请稍后重试')
+    }
+  } finally {
+    translating.value = false
+  }
+}
+
+// ===== 公开分享 =====
+async function handleShare() {
+  if (sharing.value || shareUrl.value) return
+  sharing.value = true
+  shareError.value = ''
+  try {
+    const data = await createShare(props.videoUrl, props.videoTitle)
+    shareUrl.value = `${window.location.origin}${data.path}`
+    await copyShareUrl()
+  } catch (err) {
+    if (err.status === 401) {
+      removeToken()
+      emit('need-login')
+    } else {
+      shareError.value = err.message || '生成分享页失败，请稍后重试'
+    }
+  } finally {
+    sharing.value = false
+  }
+}
+
+async function copyShareUrl() {
+  if (!shareUrl.value) return
+  try {
+    await navigator.clipboard.writeText(shareUrl.value)
+    shareCopied.value = true
+    setTimeout(() => { shareCopied.value = false }, 2000)
+  } catch (e) {
+    // 剪贴板不可用时保留输入框供手动复制
+  }
+}
+
 // ===== 字幕文件下载 =====
 function downloadSubtitle(format) {
   showSubtitleDropdown.value = false
-  const segments = subtitleData.value.segments
+  const isTranslated = format === 'trans_srt' || format === 'trans_vtt'
+  const segments = isTranslated ? translatedSegments.value : subtitleData.value.segments
   if (!segments || segments.length === 0) return
 
   let content = ''
   let ext = format
   const filename = getSafeFilename()
 
-  if (format === 'srt') {
+  if (format === 'srt' || format === 'trans_srt') {
     content = segmentsToSrt(segments)
-  } else if (format === 'vtt') {
+    ext = 'srt'
+  } else if (format === 'vtt' || format === 'trans_vtt') {
     content = segmentsToVtt(segments)
+    ext = 'vtt'
   } else {
     content = segmentsToTxt(segments)
+    ext = 'txt'
   }
 
   const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
-  triggerDownload(blob, `${filename} - 字幕.${ext}`)
+  triggerDownload(blob, `${filename} - ${translatedLang.value && isTranslated ? '译文字幕' : '字幕'}.${ext}`)
 }
 
 function segmentsToSrt(segments) {
@@ -695,12 +863,22 @@ async function startSummarize() {
   summaryText.value = ''
   mindmapMarkdown.value = ''
   quotaInfo.value = null
+  translatedSegments.value = []
+  translatedLang.value = ''
+  shareUrl.value = ''
+  shareError.value = ''
   loadingMessage.value = '正在提取视频字幕...'
 
   let settled = false
   let aborted = false
   try {
     await summarizeVideo(props.videoUrl, 'zh', {
+      status: (data) => {
+        try {
+          const parsed = JSON.parse(data)
+          if (parsed.message) loadingMessage.value = parsed.message
+        } catch (e) { /* ignore parse error */ }
+      },
       subtitle: (data) => {
         try {
           subtitleData.value = JSON.parse(data)
@@ -731,7 +909,8 @@ async function startSummarize() {
         try {
           const parsed = JSON.parse(data)
           if (parsed.need_login) {
-            emit('need-login')
+            // 总结流程中断，登录成功后需要自动重跑
+            emit('need-login', { retrySummary: true })
             return
           }
           if (parsed.need_vip) {
@@ -743,15 +922,15 @@ async function startSummarize() {
           alert('总结失败: ' + data)
         }
       },
-    }, { signal })
+    }, { signal, title: props.videoTitle || '' })
   } catch (err) {
     settled = true
     if (err.name === 'AbortError') {
       aborted = true
     } else if (err.status === 401) {
-      // 携带的 Token 已失效：清理本地登录态并提示重新登录
+      // 携带的 Token 已失效：清理本地登录态并提示重新登录（总结中断，登录后重跑）
       removeToken()
-      emit('need-login')
+      emit('need-login', { retrySummary: true })
     } else {
       alert('总结请求失败: ' + err.message)
     }
@@ -781,6 +960,18 @@ async function sendQuestion() {
   const signal = chatController.signal
 
   chatInput.value = ''
+  // 收集最近几轮有效问答作为上下文，让追问（如"第二点展开说说"）能接上
+  const priorMessages = chatMessages.value.slice()
+  const history = []
+  for (let i = 0; i < priorMessages.length - 1; i++) {
+    const msg = priorMessages[i]
+    if (msg.role !== 'user') continue
+    const reply = priorMessages[i + 1]
+    if (reply && reply.role === 'assistant' && reply.content && !reply.content.includes('❌')) {
+      history.push({ question: msg.content.slice(0, 500), answer: reply.content.slice(0, 1200) })
+      i++
+    }
+  }
   chatMessages.value.push({ role: 'user', content: question })
 
   const aiMessage = { role: 'assistant', content: '', loading: true }
@@ -815,17 +1006,25 @@ async function sendQuestion() {
           settled = true
           aiReply.loading = false
           chatLoading.value = false
+          let message = '回答失败'
+          let needLogin = false
+          let needVip = false
           try {
             const parsed = JSON.parse(data)
-            aiReply.content = '❌ ' + (parsed.message || '回答失败')
-            if (parsed.need_login) emit('need-login')
-            if (parsed.need_vip) emit('need-vip')
-          } catch (e) {
-            aiReply.content = '❌ 回答失败'
-          }
+            message = parsed.message || message
+            needLogin = !!parsed.need_login
+            needVip = !!parsed.need_vip
+          } catch (e) { /* 非 JSON 错误体 */ }
+          // 已经流式输出部分内容时保留，只在末尾追加错误提示，避免整段回答被覆盖
+          aiReply.content = aiReply.content
+            ? `${aiReply.content}\n\n❌ ${message}`
+            : `❌ ${message}`
+          if (needLogin) emit('need-login')
+          if (needVip) emit('need-vip')
         },
       },
-      { signal }
+      { signal },
+      history.slice(-3)
     )
   } catch (err) {
     settled = true

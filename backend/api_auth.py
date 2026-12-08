@@ -16,7 +16,14 @@ from auth import (
     validate_password,
     verify_password,
 )
-from database import create_user, get_user_by_email, parse_iso_datetime
+from database import (
+    FREE_DAILY_SUMMARY_LIMIT,
+    create_user,
+    get_summary_remaining,
+    get_user_by_email,
+    parse_iso_datetime,
+)
+from executors import run_blocking
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -187,7 +194,11 @@ def login(req: LoginRequest, request: Request):
 
 @router.get("/me")
 async def get_me(user: dict = Depends(get_current_user)):
+    data = _build_user_response(user)
+    # 用户中心需要展示当日剩余 AI 次数；SQLite 读取放线程池，避免阻塞事件循环
+    data["summary_remaining"] = await run_blocking(get_summary_remaining, user["id"])
+    data["daily_limit"] = FREE_DAILY_SUMMARY_LIMIT
     return {
         "success": True,
-        "data": _build_user_response(user),
+        "data": data,
     }

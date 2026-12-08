@@ -1,0 +1,7 @@
+__pycache__
+*.py[cod]
+data
+downloads
+logs
+.env
+test_*.py

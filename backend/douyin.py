@@ -44,6 +44,8 @@ MOBILE_HEADERS = {
 }
 
 _URL_PATTERN = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+# 分享文案里的链接常紧跟中英文标点或括号，需一并去掉，否则脏字符会带进重定向请求
+_TRAILING_PUNCTUATION = ").,;!?。，；！？、）］】》」』”’\"'"
 
 
 def is_douyin_url(url: str) -> bool:
@@ -148,7 +150,7 @@ class DouyinParser:
         if not match:
             raise ValueError("未找到有效的抖音链接")
         candidate = match.group(0).strip().strip('"').strip("'")
-        return candidate.rstrip(").,;!?")
+        return candidate.rstrip(_TRAILING_PUNCTUATION)
 
     def _resolve_redirect(self, share_url: str) -> str:
         """解析短链接重定向"""

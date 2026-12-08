@@ -27,7 +27,7 @@
 
       <div class="mt-10 text-center">
         <p class="text-sm text-text-muted">
-          全程无需注册登录，手机浏览器也能操作。更新于 2026 年 3 月。
+          视频下载无需注册登录，手机浏览器也能操作；AI 总结与问答登录后即可使用。更新于 2026 年 12 月。
         </p>
       </div>
     </div>

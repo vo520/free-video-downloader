@@ -103,6 +103,8 @@ def _validate_price(price_id: str, plan: dict) -> None:
             price = stripe.Price.retrieve(price_id)
         except stripe.StripeError as e:
             raise HTTPException(status_code=500, detail=f"读取套餐价格失败: {str(e)}")
+        # 新版 stripe-python 返回 StripeObject，不是 dict，直接 .get() 会抛异常
+        price = price.to_dict() if hasattr(price, "to_dict") else price
         price_info = {
             "amount": price.get("unit_amount"),
             "currency": (price.get("currency") or "").lower(),
@@ -271,6 +273,10 @@ async def stripe_webhook(request: Request):
         return JSONResponse(status_code=400, content={"error": "Invalid payload"})
     except stripe.SignatureVerificationError:
         return JSONResponse(status_code=400, content={"error": "Invalid signature"})
+
+    # 新版 stripe-python 的 Event/Session 是 StripeObject（非 dict），
+    # 后续代码按 dict 取值，这里统一递归转成 dict（to_dict 会处理嵌套对象）
+    event = event.to_dict() if hasattr(event, "to_dict") else event
 
     if event["type"] == "checkout.session.completed":
         session = event["data"]["object"]

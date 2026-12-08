@@ -20,6 +20,7 @@ def _find_ffmpeg_path() -> Optional[str]:
 
 DOWNLOAD_SOCKET_TIMEOUT = 20
 DOWNLOAD_MAX_BYTES = 2 * 1024 ** 3  # 单文件上限 2GB，避免被用作大文件代理
+ASR_MAX_BYTES = 24 * 1024 ** 2  # ASR 音频上限：多数转写接口限制 25MB
 
 # 所有 yt-dlp 调用共用的基础选项：限制网络等待，避免上游挂起长期占用线程
 _COMMON_YDL_OPTS = {
@@ -252,6 +253,46 @@ class VideoDownloader:
             "title": info.get("title", "video"),
             "ext": actual_ext,
         }
+
+    def download_audio(self, url: str) -> str:
+        """下载最小音频用于 ASR 转写，调用方负责删除返回的文件"""
+        token = uuid.uuid4().hex[:8]
+
+        def _check_size(d):
+            if (d.get("downloaded_bytes") or 0) > ASR_MAX_BYTES:
+                raise ValueError("音频超过转写大小上限")
+
+        ydl_opts = {
+            **_COMMON_YDL_OPTS,
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join(self.DOWNLOAD_DIR, f"asr-%(id)s-{token}.%(ext)s"),
+            "max_filesize": ASR_MAX_BYTES,
+            "progress_hooks": [_check_size],
+        }
+        if self.has_ffmpeg:
+            ydl_opts["ffmpeg_location"] = self.ffmpeg_path
+            ydl_opts["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "48",
+            }]
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.extract_info(url, download=True)
+        except Exception:
+            self._cleanup_partial(token)
+            raise
+
+        candidates = [
+            os.path.join(self.DOWNLOAD_DIR, f)
+            for f in os.listdir(self.DOWNLOAD_DIR)
+            if f"-{token}." in f and not f.endswith((".part", ".ytdl", ".temp"))
+        ]
+        if not candidates:
+            self._cleanup_partial(token)
+            raise ValueError("音频下载失败")
+        return max(candidates, key=os.path.getsize)
 
     def get_direct_url(self, url: str, format_id: str) -> dict:
         """获取视频直链"""

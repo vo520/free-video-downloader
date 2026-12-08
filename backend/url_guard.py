@@ -11,6 +11,9 @@ from fastapi import HTTPException
 _URL_PATTERN = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 # 分享文案里链接后面可能紧跟中文标点或引号
 _TRAILING_CHARS = " \t\r\n)。，,；;！!？?\"'`）】》」』“”‘’〈〉《》<>[]（）"
+# 中文/日文/韩文正文常紧贴在链接后（如“看这个https://x.com/a真的好看”），
+# 没有空白分隔时按首个 CJK 字符截断，避免把后面的文案并入链接
+_CJK_PATTERN = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
 
 
 def extract_first_url(text: str) -> str:
@@ -19,7 +22,8 @@ def extract_first_url(text: str) -> str:
     match = _URL_PATTERN.search(text)
     if not match:
         return text
-    return match.group(0).rstrip(_TRAILING_CHARS)
+    url = _CJK_PATTERN.split(match.group(0), maxsplit=1)[0]
+    return url.rstrip(_TRAILING_CHARS)
 
 
 def _is_blocked_ip(raw: str) -> bool:

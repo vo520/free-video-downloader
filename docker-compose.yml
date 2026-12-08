@@ -1,0 +1,27 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    image: free-video-downloader-backend:latest
+    container_name: free-video-backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    # 仅监听本机，由宝塔 Nginx 反代；8000 已被其它服务占用，改用 8100
+    ports:
+      - "127.0.0.1:8100:8000"
+    volumes:
+      - ./backend/data:/app/data
+      - ./backend/downloads:/app/downloads
+      - ./backend/logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
