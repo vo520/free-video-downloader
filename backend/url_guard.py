@@ -27,14 +27,9 @@ def _is_blocked_ip(raw: str) -> bool:
     ip = ipaddress.ip_address(raw.split("%")[0])
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
-    return (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+    # is_global 覆盖私网、回环、链路本地、保留网段以及 CGNAT(100.64/10)；
+    # 多播地址在 ipaddress 中仍被判定为 global，需单独拦截
+    return (not ip.is_global) or ip.is_multicast
 
 
 def _all_public(infos) -> bool:

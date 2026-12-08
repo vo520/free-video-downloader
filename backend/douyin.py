@@ -56,8 +56,8 @@ def is_douyin_url(url: str) -> bool:
         return False
 
 
-class _FileTooLargeError(Exception):
-    """下载文件超过大小上限，不参与重试"""
+class _DownloadAbortedError(Exception):
+    """确定性下载失败（超限/空内容），重试也不会成功"""
 
 
 class DouyinParser:
@@ -450,17 +450,19 @@ class DouyinParser:
                             if chunk:
                                 written += len(chunk)
                                 if written > max_bytes:
-                                    raise _FileTooLargeError("文件超过 2GB 大小上限")
+                                    raise _DownloadAbortedError("文件超过 2GB 大小上限")
                                 f.write(chunk)
+                    if written == 0:
+                        # 空响应多由防盗链/临时故障导致，重试无意义
+                        raise _DownloadAbortedError("下载内容为空")
                 temp_path.replace(filepath)
                 return
-            except _FileTooLargeError:
+            except _DownloadAbortedError as e:
                 try:
                     temp_path.unlink()
                 except OSError:
                     pass
-                # 超限属于确定性错误，重试也不会成功
-                raise ValueError("文件超过 2GB 大小上限")
+                raise ValueError(str(e))
             except Exception as e:
                 try:
                     temp_path.unlink()

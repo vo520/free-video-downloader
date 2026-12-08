@@ -135,11 +135,18 @@ class SubtitleExtractor:
                 return empty
 
             best = subtitle_list[0]
+            # 优先人工中文字幕，其次 AI 中文字幕（lan 形如 ai-zh）；
+            # 只认 zh/zh-Hans/zh-CN 会把 AI 中文漏掉，列表首项是外语时选错语言
             for s in subtitle_list:
                 lang = s.get("lan", "")
                 if lang in ("zh", "zh-Hans", "zh-CN"):
                     best = s
                     break
+            else:
+                for s in subtitle_list:
+                    if s.get("lan", "").startswith("ai-zh"):
+                        best = s
+                        break
 
             sub_type = "auto" if best.get("lan", "").startswith("ai-") else "manual"
 

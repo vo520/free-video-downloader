@@ -415,14 +415,6 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
         if summary_parts:
             _cache_set(user["id"], url, req.language, subtitle_data, "".join(summary_parts), mindmap_md)
 
-        quota_info = {"remaining": remaining, "limit": FREE_DAILY_SUMMARY_LIMIT}
-        yield ServerSentEvent(
-            raw_data=json.dumps(quota_info, ensure_ascii=False),
-            event="quota",
-        )
-
-        yield ServerSentEvent(raw_data="[DONE]", event="done")
-
     except Exception:
         # 原始异常只写日志，SSE 只回通用文案，避免把内部错误细节暴露给前端
         logger.exception("[Summarize] 用户 %s 处理 %s 失败", user["id"], url)
@@ -441,6 +433,17 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
                     await _refund_ai_quota(user["id"])
                 except Exception:
                     pass
+
+    # 额度事件放在 finally 之后：未产出任何内容时退款已完成，前端拿到的余额才是真实值
+    final_remaining = await run_blocking(get_summary_remaining, user["id"])
+    yield ServerSentEvent(
+        raw_data=json.dumps(
+            {"remaining": final_remaining, "limit": FREE_DAILY_SUMMARY_LIMIT},
+            ensure_ascii=False,
+        ),
+        event="quota",
+    )
+    yield ServerSentEvent(raw_data="[DONE]", event="done")
 
 
 @router.post("/chat", response_class=EventSourceResponse)
@@ -519,12 +522,6 @@ async def chat_with_video(
             answer_started = True
             yield ServerSentEvent(raw_data=json.dumps(token, ensure_ascii=False), event="answer")
 
-        yield ServerSentEvent(
-            raw_data=json.dumps({"remaining": remaining, "limit": FREE_DAILY_SUMMARY_LIMIT}, ensure_ascii=False),
-            event="quota",
-        )
-        yield ServerSentEvent(raw_data="[DONE]", event="done")
-
     except Exception:
         # 原始异常只写日志，SSE 只回通用文案，避免把内部错误细节暴露给前端
         logger.exception("[Chat] 用户 %s 处理 %s 失败", user["id"], url)
@@ -542,3 +539,14 @@ async def chat_with_video(
                     await _refund_ai_quota(user["id"])
                 except Exception:
                     pass
+
+    # 额度事件放在 finally 之后：未产出任何回答时退款已完成，前端拿到的余额才是真实值
+    final_remaining = await run_blocking(get_summary_remaining, user["id"])
+    yield ServerSentEvent(
+        raw_data=json.dumps(
+            {"remaining": final_remaining, "limit": FREE_DAILY_SUMMARY_LIMIT},
+            ensure_ascii=False,
+        ),
+        event="quota",
+    )
+    yield ServerSentEvent(raw_data="[DONE]", event="done")

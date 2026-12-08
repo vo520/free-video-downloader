@@ -168,11 +168,15 @@ class VideoDownloader:
         results.sort(key=lambda x: x["height"], reverse=True)
 
         # 存在仅视频的分离流时提供合并项：YouTube 等平台高清画质必须合并音频才能播放
-        if self.has_ffmpeg and any(not r["has_audio"] for r in results) and results:
-            best_video = results[0]
+        video_only = [r for r in results if not r["has_audio"]]
+        best_muxed_height = max((r["height"] for r in results if r["has_audio"]), default=0)
+        # 纯视频流不如已有混流格式高时，合并项并不是真正的"最佳"，不额外插入避免误导
+        if self.has_ffmpeg and video_only and video_only[0]["height"] >= best_muxed_height:
+            # 按最高画质的纯视频流标注，避免用混流格式的高度导致画质描述与实际下载不符
+            best_video = video_only[0]
             merged = {
                 **best_video,
-                "format_id": f"bestvideo+bestaudio/best",
+                "format_id": "bestvideo+bestaudio/best",
                 "label": f"{best_video['height']}p 最佳 (视频+音频合并)" if best_video['height'] else "最佳画质 (视频+音频合并)",
                 "has_audio": True,
                 "acodec": "merged",
@@ -217,6 +221,7 @@ class VideoDownloader:
             raise
 
         if not info:
+            self._cleanup_partial(token)
             raise ValueError("下载失败")
 
         title = self._sanitize_filename(info.get("title", "video"))
@@ -235,7 +240,9 @@ class VideoDownloader:
         elif prepared and os.path.exists(prepared):
             filepath = prepared
         else:
-            filepath = os.path.join(self.DOWNLOAD_DIR, f"{title}.{ext}")
+            # 不按标题猜路径：成品名带随机 token，猜出来的路径可能命中其他并发下载的文件
+            self._cleanup_partial(token)
+            raise ValueError("下载失败：未生成文件")
 
         # 以实际落盘文件后缀为准（合流后可能变为 mp4）
         actual_ext = os.path.splitext(filepath)[1].lstrip(".") or ext

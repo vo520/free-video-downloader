@@ -411,16 +411,18 @@ async def proxy_thumbnail(
 ):
     """代理获取视频缩略图，绕过防盗链（仅限公网 http/https 图片）"""
     _check_thumbnail_rate(request)
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    referer = _thumbnail_referer(url)
-    if referer:
-        headers["Referer"] = referer
+    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     await _THUMBNAIL_SEMAPHORE.acquire()
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
             for _ in range(4):
                 if not await is_public_http_url(url):
                     raise HTTPException(status_code=400, detail="不支持的缩略图地址")
+                # 每一跳按当前域名重新计算 Referer：重定向到其他主机时不能沿用上一跳站点的 Referer
+                headers = {"User-Agent": user_agent}
+                referer = _thumbnail_referer(url)
+                if referer:
+                    headers["Referer"] = referer
                 async with client.stream("GET", url, headers=headers) as resp:
                     if resp.is_redirect:
                         location = resp.headers.get("location")

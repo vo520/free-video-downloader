@@ -245,7 +245,7 @@
               <div class="flex gap-2 pt-3 border-t border-border-light">
                 <input
                   v-model="chatInput"
-                  @keydown.enter.prevent="sendQuestion"
+                  @keydown.enter="onChatEnter"
                   type="text"
                   placeholder="输入你的问题..."
                   class="flex-1 h-11 px-4 rounded-xl border border-border bg-white text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary transition-all"
@@ -763,6 +763,13 @@ async function startSummarize() {
       alert('连接中断，请重试')
     }
   }
+}
+
+function onChatEnter(e) {
+  // 中文输入法组合态下回车用于确认候选词，此时不能发送，也不能 preventDefault 打断候选
+  if (e.isComposing) return
+  e.preventDefault()
+  sendQuestion()
 }
 
 async function sendQuestion() {
