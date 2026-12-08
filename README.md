@@ -149,6 +149,8 @@ cp .env.example .env
 python main.py
 ```
 
+> **部署提醒**：限流计数、结果缓存与 AI 并发信号量都保存在**进程内存**中，请保持单进程运行（如 `uvicorn main:app --workers 1`）。多 worker 会让各进程的限流与额度统计互相独立，缓存也无法共享。
+
 ### 4. 启动 Vue 3 前端
 
 新开终端进入 `frontend` 目录，安装前端依赖并启动本地开发服务器。

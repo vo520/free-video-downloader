@@ -50,7 +50,7 @@
               <p class="text-sm text-white/70">解锁全部功能，无限制使用</p>
             </div>
             <div class="mb-6">
-              <span class="text-4xl font-bold">¥9.9</span>
+              <span class="text-4xl font-bold">¥{{ vipPrice }}</span>
               <span class="text-white/70 text-sm ml-1">/月</span>
               <span class="ml-2 text-xs bg-white/20 px-2 py-0.5 rounded-full">限时优惠</span>
             </div>
@@ -76,11 +76,29 @@
 </template>
 
 <script setup>
+import { ref, onMounted } from 'vue'
+import { getPlans } from '../api/payment.js'
+
 const props = defineProps({
   user: { type: Object, default: null },
 })
 
 const emit = defineEmits(['open-vip', 'need-login'])
+
+// 价格由后端套餐接口下发，避免硬编码与后端 PLANS 配置不一致
+const vipPrice = ref('9.9')
+
+onMounted(async () => {
+  try {
+    const plans = await getPlans()
+    const monthly = plans?.find((p) => p.plan_type === 'monthly')
+    if (monthly && typeof monthly.amount === 'number') {
+      vipPrice.value = (monthly.amount / 100).toFixed(2).replace(/\.?0+$/, '')
+    }
+  } catch {
+    // 接口不可用时保留默认展示价，不阻断页面
+  }
+})
 
 const freePlan = [
   '无限次视频下载',

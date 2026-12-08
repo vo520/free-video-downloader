@@ -1,37 +1,75 @@
 import os
 import asyncio
+import logging
+import threading
+import time
 from contextlib import asynccontextmanager
-from urllib.parse import unquote
+from urllib.parse import urljoin, urlparse
 
 from dotenv import load_dotenv
 load_dotenv()
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from downloader import VideoDownloader
 from douyin import DouyinParser, is_douyin_url
 from database import init_db
+from executors import run_blocking, run_media, shutdown_executors
+from url_guard import extract_first_url, is_public_http_url, require_public_url
 
 
 downloader = VideoDownloader()
 douyin_parser = DouyinParser(download_dir=downloader.DOWNLOAD_DIR)
+logger = logging.getLogger("main")
+
+
+_STALE_DOWNLOAD_SECONDS = 2 * 60 * 60
+
+
+def _clear_download_dir() -> None:
+    """清空下载临时目录；目录不存在时静默跳过"""
+    download_dir = downloader.DOWNLOAD_DIR
+    if not os.path.exists(download_dir):
+        return
+    for name in os.listdir(download_dir):
+        try:
+            os.remove(os.path.join(download_dir, name))
+        except OSError:
+            pass
+
+
+def _purge_stale_downloads(max_age: float = _STALE_DOWNLOAD_SECONDS) -> None:
+    """清理长时间未更新的残留文件（正在下载的文件 mtime 会持续刷新）"""
+    now = time.time()
+    try:
+        entries = list(os.scandir(downloader.DOWNLOAD_DIR))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            if now - entry.stat().st_mtime < max_age:
+                continue
+            os.remove(entry.path)
+        except OSError:
+            continue
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    # 启动时也清理一次：进程非正常退出时残留的临时文件不会被回收
+    _clear_download_dir()
     yield
-    download_dir = downloader.DOWNLOAD_DIR
-    if os.path.exists(download_dir):
-        for f in os.listdir(download_dir):
-            try:
-                os.remove(os.path.join(download_dir, f))
-            except OSError:
-                pass
+    _clear_download_dir()
+    # 回收专用线程池，避免残留线程拖住退出
+    shutdown_executors()
 
 
 app = FastAPI(
@@ -41,22 +79,108 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+def _cors_origins() -> list[str]:
+    """CORS 白名单：优先读 CORS_ORIGINS，否则仅放行本地前端与 FRONTEND_URL。"""
+    raw = os.getenv("CORS_ORIGINS", "")
+    if raw.strip():
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+    frontend = os.getenv("FRONTEND_URL", "http://localhost:5173").strip()
+    return sorted({frontend, "http://localhost:5173", "http://127.0.0.1:5173"})
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins(),
+    # JWT 通过 Authorization 头传递，不依赖 Cookie，无需携带凭证
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
 class ParseRequest(BaseModel):
-    url: str
+    url: str = Field(..., max_length=2048)
 
 
 class DownloadRequest(BaseModel):
-    url: str
-    format_id: str = "bestvideo+bestaudio/best"
+    url: str = Field(..., max_length=2048)
+    format_id: str = Field(default="bestvideo+bestaudio/best", max_length=64)
+
+
+# 匿名接口按 IP 限流，避免被当作开放式解析/下载代理滥用
+_DOWNLOAD_MAX_PER_WINDOW = 30
+_DOWNLOAD_WINDOW_SECONDS = 10 * 60
+_PARSE_MAX_PER_WINDOW = 60
+_PARSE_WINDOW_SECONDS = 10 * 60
+_THUMBNAIL_MAX_PER_WINDOW = 120
+_THUMBNAIL_WINDOW_SECONDS = 10 * 60
+
+_download_hits: dict[str, list[float]] = {}
+_parse_hits: dict[str, list[float]] = {}
+_thumbnail_hits: dict[str, list[float]] = {}
+_rate_lock = threading.Lock()
+
+
+def _client_ip(request: Request) -> str:
+    """反代场景下按受信层数取 X-Forwarded-For；TRUSTED_PROXY_HOPS=0 时忽略该头。"""
+    try:
+        hops = int(os.getenv("TRUSTED_PROXY_HOPS", "0") or 0)
+    except ValueError:
+        hops = 0
+    if hops > 0:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+            if parts:
+                return parts[max(0, len(parts) - hops)]
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate(store, lock, request: Request, limit: int, window: float, detail: str):
+    ip = _client_ip(request)
+    now = time.monotonic()
+    with lock:
+        hits = [t for t in store.get(ip, []) if now - t < window]
+        if len(hits) >= limit:
+            raise HTTPException(status_code=429, detail=detail)
+        hits.append(now)
+        store[ip] = hits
+
+        if len(store) > 2000:
+            stale = [
+                key for key, values in store.items()
+                if not values or now - values[-1] >= window
+            ]
+            for key in stale:
+                store.pop(key, None)
+
+
+def _check_download_rate(request: Request):
+    _check_rate(
+        _download_hits, _rate_lock, request,
+        _DOWNLOAD_MAX_PER_WINDOW, _DOWNLOAD_WINDOW_SECONDS,
+        "下载过于频繁，请稍后再试",
+    )
+
+
+def _check_parse_rate(request: Request):
+    _check_rate(
+        _parse_hits, _rate_lock, request,
+        _PARSE_MAX_PER_WINDOW, _PARSE_WINDOW_SECONDS,
+        "解析过于频繁，请稍后再试",
+    )
+
+
+def _check_thumbnail_rate(request: Request):
+    _check_rate(
+        _thumbnail_hits, _rate_lock, request,
+        _THUMBNAIL_MAX_PER_WINDOW, _THUMBNAIL_WINDOW_SECONDS,
+        "缩略图请求过于频繁，请稍后再试",
+    )
+
+
+# 限制同时解析数，避免并发请求把 yt-dlp 线程与带宽占满
+_PARSE_SEMAPHORE = asyncio.Semaphore(6)
 
 
 @app.get("/api/health")
@@ -65,85 +189,274 @@ async def health_check():
 
 
 @app.post("/api/parse")
-async def parse_video(req: ParseRequest):
+async def parse_video(req: ParseRequest, request: Request):
     """解析视频信息（抖音走专用模块，其他走 yt-dlp）"""
+    _check_parse_rate(request)
+    url = extract_first_url(req.url)
+    await require_public_url(url)
     try:
-        loop = asyncio.get_event_loop()
-        if is_douyin_url(req.url):
-            result = await loop.run_in_executor(None, douyin_parser.parse, req.url)
-        else:
-            result = await loop.run_in_executor(None, downloader.parse_video, req.url)
+        # 限制并发解析数，避免大量请求同时拉起 yt-dlp 耗尽线程与带宽
+        async with _PARSE_SEMAPHORE:
+            if is_douyin_url(url):
+                result = await run_media(douyin_parser.parse, url)
+            else:
+                result = await run_media(downloader.parse_video, url)
+        # 剔除内部字段（如抖音的 _direct_url），避免绕过直链接口的校验与限流
+        for fmt in result.get("formats") or []:
+            for key in [k for k in fmt if k.startswith("_")]:
+                fmt.pop(key, None)
         return {"success": True, "data": result}
     except Exception as e:
+        logger.warning("[Parse] %s 解析失败: %s", url, e)
         raise HTTPException(status_code=400, detail={
             "success": False,
-            "error": f"解析失败: {str(e)}"
+            "error": "解析失败，请检查链接是否有效或稍后再试"
         })
 
 
-@app.post("/api/download")
-async def download_video(req: DownloadRequest):
-    """服务端下载视频后提供文件下载（抖音走专用模块）"""
-    try:
-        loop = asyncio.get_event_loop()
-        if is_douyin_url(req.url):
-            result = await loop.run_in_executor(None, douyin_parser.download, req.url)
-        else:
-            result = await loop.run_in_executor(
-                None, downloader.download_video, req.url, req.format_id
-            )
-        filepath = result["filepath"]
-        if not os.path.exists(filepath):
-            raise HTTPException(status_code=500, detail="下载的文件不存在")
+# 限制同时下载数，避免多个大文件并发落盘耗尽磁盘/内存
+_DOWNLOAD_SEMAPHORE = asyncio.Semaphore(3)
 
+# 临时目录容量阈值：超过后拒绝新下载，避免慢客户端/并发把磁盘占满
+_MAX_DOWNLOAD_DIR_BYTES = 4 * 1024 * 1024 * 1024
+# 单次下载在完成前按 2GB 预估占用，把“在途下载”也计入容量判断
+_DOWNLOAD_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
+_inflight_download_bytes = 0
+_inflight_lock = threading.Lock()
+
+
+def _require_same_site(request: Request) -> None:
+    """GET 下载会被 <img>/<script> 等跨站资源触发，用 Fetch Metadata 拦截非导航请求"""
+    site = request.headers.get("sec-fetch-site", "").lower()
+    dest = request.headers.get("sec-fetch-dest", "").lower()
+    mode = request.headers.get("sec-fetch-mode", "").lower()
+    if site or dest or mode:
+        if site == "cross-site":
+            raise HTTPException(status_code=403, detail="禁止跨站调用下载接口")
+        if mode == "no-cors" or dest in {
+            "image", "script", "style", "font", "iframe", "frame", "embed", "object",
+        }:
+            raise HTTPException(status_code=403, detail="禁止非导航方式调用下载接口")
+        return
+
+    # 老浏览器或部分客户端不带 Fetch Metadata：退回比对 Origin/Referer 与 Host，
+    # 同时允许 CORS 白名单内的前端域名，避免前后端分域部署时被误拦
+    source = request.headers.get("origin") or request.headers.get("referer")
+    host = (request.headers.get("host") or "").lower()
+    if source and host:
+        parsed = urlparse(source)
+        origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+        allowed = {o.lower().rstrip("/") for o in _cors_origins()}
+        if parsed.netloc.lower() != host and origin not in allowed:
+            raise HTTPException(status_code=403, detail="禁止跨站调用下载接口")
+
+
+def _download_dir_size() -> int:
+    """统计下载临时目录当前占用字节数（失败时按 0 处理）"""
+    total = 0
+    try:
+        for name in os.listdir(downloader.DOWNLOAD_DIR):
+            try:
+                total += os.path.getsize(os.path.join(downloader.DOWNLOAD_DIR, name))
+            except OSError:
+                continue
+    except OSError:
+        return 0
+    return total
+
+
+async def _prepare_download(url: str, format_id: str) -> tuple[str, str]:
+    """下载到服务端临时目录，返回 (文件路径, 下载文件名)"""
+    global _inflight_download_bytes
+    url = extract_first_url(url)
+    await require_public_url(url)
+    async with _DOWNLOAD_SEMAPHORE:
+        # 容量检查放进信号量内，并把在途下载与本次预留一起算上，避免超卖
+        used = await run_blocking(_download_dir_size)
+        if used + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES > _MAX_DOWNLOAD_DIR_BYTES:
+            # 触及上限时先清理长时间未更新的残留文件，再复检一次
+            await run_blocking(_purge_stale_downloads)
+            used = await run_blocking(_download_dir_size)
+        with _inflight_lock:
+            if used + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES > _MAX_DOWNLOAD_DIR_BYTES:
+                raise HTTPException(status_code=503, detail="服务器临时空间不足，请稍后再试")
+            _inflight_download_bytes += _DOWNLOAD_RESERVE_BYTES
+        try:
+            if is_douyin_url(url):
+                mode = "audio" if format_id == "douyin_audio" else "video"
+                result = await run_media(douyin_parser.download, url, mode)
+            else:
+                result = await run_media(downloader.download_video, url, format_id)
+        finally:
+            with _inflight_lock:
+                _inflight_download_bytes = max(0, _inflight_download_bytes - _DOWNLOAD_RESERVE_BYTES)
+    filepath = result["filepath"]
+    if not os.path.exists(filepath):
+        raise HTTPException(status_code=500, detail="下载的文件不存在")
+    return filepath, result["filename"]
+
+
+@app.post("/api/download")
+async def download_video(req: DownloadRequest, request: Request):
+    """服务端下载视频后提供文件下载（抖音走专用模块）"""
+    _check_download_rate(request)
+    try:
+        filepath, filename = await _prepare_download(req.url, req.format_id)
         return FileResponse(
             path=filepath,
-            filename=result["filename"],
+            filename=filename,
             media_type="application/octet-stream",
+            background=BackgroundTask(_remove_temp_file, filepath),
         )
     except HTTPException:
         raise
     except Exception as e:
+        logger.warning("[Download] 下载失败: %s", e)
         raise HTTPException(status_code=400, detail={
             "success": False,
-            "error": f"下载失败: {str(e)}"
+            "error": "下载失败，请稍后再试"
+        })
+
+
+@app.get("/api/download")
+async def download_video_get(
+    request: Request,
+    url: str = Query(..., max_length=2048, description="视频链接"),
+    format_id: str = Query("bestvideo+bestaudio/best", max_length=64, description="格式ID"),
+):
+    """GET 版下载接口，供浏览器原生下载（避免前端把整段视频读入内存）"""
+    _require_same_site(request)
+    _check_download_rate(request)
+    try:
+        filepath, filename = await _prepare_download(url, format_id)
+        return FileResponse(
+            path=filepath,
+            filename=filename,
+            media_type="application/octet-stream",
+            background=BackgroundTask(_remove_temp_file, filepath),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning("[Download] 下载失败: %s", e)
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": "下载失败，请稍后再试"
         })
 
 
 @app.post("/api/direct-url")
-async def get_direct_url(req: DownloadRequest):
+async def get_direct_url(req: DownloadRequest, request: Request):
     """获取视频直链"""
+    _check_parse_rate(request)
+    url = extract_first_url(req.url)
+    await require_public_url(url)
     try:
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(
-            None, downloader.get_direct_url, req.url, req.format_id
-        )
+        async with _PARSE_SEMAPHORE:
+            if is_douyin_url(url):
+                result = await run_media(douyin_parser.get_direct_url, url, req.format_id)
+            else:
+                result = await run_media(downloader.get_direct_url, url, req.format_id)
         return {"success": True, "data": result}
     except Exception as e:
+        logger.warning("[DirectURL] %s 获取失败: %s", url, e)
         raise HTTPException(status_code=400, detail={
             "success": False,
-            "error": f"获取直链失败: {str(e)}"
+            "error": "获取直链失败，请稍后再试"
         })
 
 
-@app.get("/api/proxy/thumbnail")
-async def proxy_thumbnail(url: str = Query(..., description="缩略图URL")):
-    """代理获取视频缩略图，绕过防盗链"""
+MAX_THUMBNAIL_BYTES = 10 * 1024 * 1024
+# 限制缩略图代理的全局并发，避免被当作无上限的流量中继
+_THUMBNAIL_SEMAPHORE = asyncio.Semaphore(6)
+# 只允许白名单内的位图类型，避免 image/svg+xml 等可执行内容造成 XSS
+_ALLOWED_THUMBNAIL_TYPES = {
+    "image/jpeg", "image/png", "image/webp", "image/gif", "image/avif",
+}
+
+
+def _remove_temp_file(path: str):
+    """响应发送完成后删除服务端临时文件"""
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-            resp = await client.get(url, headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                "Referer": url,
-            })
-            resp.raise_for_status()
-            content_type = resp.headers.get("content-type", "image/jpeg")
-            return StreamingResponse(
-                iter([resp.content]),
-                media_type=content_type,
-                headers={"Cache-Control": "public, max-age=86400"},
-            )
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# 各站点 CDN 的防盗链白名单要求 Referer 来自站点自身域名，
+# 拿图片地址当 Referer 会被判成外链直接 403，这里按 CDN 域名映射到站点首页
+_THUMBNAIL_REFERERS = {
+    "bilibili.com": "https://www.bilibili.com/",
+    "hdslb.com": "https://www.bilibili.com/",
+    "douyin.com": "https://www.douyin.com/",
+    "iesdouyin.com": "https://www.douyin.com/",
+    "douyinpic.com": "https://www.douyin.com/",
+    "ytimg.com": "https://www.youtube.com/",
+}
+
+
+def _thumbnail_referer(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    for domain, referer in _THUMBNAIL_REFERERS.items():
+        if host == domain or host.endswith("." + domain):
+            return referer
+    # 未识别的站点不带 Referer：多数 CDN 允许空 Referer，外链 Referer 反而会被拒
+    return ""
+
+
+@app.get("/api/proxy/thumbnail")
+async def proxy_thumbnail(
+    request: Request,
+    url: str = Query(..., max_length=2048, description="缩略图URL"),
+):
+    """代理获取视频缩略图，绕过防盗链（仅限公网 http/https 图片）"""
+    _check_thumbnail_rate(request)
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    referer = _thumbnail_referer(url)
+    if referer:
+        headers["Referer"] = referer
+    await _THUMBNAIL_SEMAPHORE.acquire()
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+            for _ in range(4):
+                if not await is_public_http_url(url):
+                    raise HTTPException(status_code=400, detail="不支持的缩略图地址")
+                async with client.stream("GET", url, headers=headers) as resp:
+                    if resp.is_redirect:
+                        location = resp.headers.get("location")
+                        if not location:
+                            break
+                        url = urljoin(url, location)
+                        continue
+
+                    resp.raise_for_status()
+                    content_type = resp.headers.get("content-type", "")
+                    media_type = (content_type or "").split(";")[0].strip().lower()
+                    if media_type not in _ALLOWED_THUMBNAIL_TYPES:
+                        raise HTTPException(status_code=502, detail="缩略图加载失败")
+
+                    body = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > MAX_THUMBNAIL_BYTES:
+                            raise HTTPException(status_code=502, detail="缩略图加载失败")
+
+                    return Response(
+                        content=bytes(body),
+                        media_type=media_type,
+                        headers={
+                            "Cache-Control": "public, max-age=86400",
+                            "X-Content-Type-Options": "nosniff",
+                        },
+                    )
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=502, detail="缩略图加载失败")
+    finally:
+        _THUMBNAIL_SEMAPHORE.release()
+
+    raise HTTPException(status_code=502, detail="缩略图加载失败")
 
 
 # 挂载功能模块路由

@@ -1,6 +1,7 @@
 import os
 import re
 import shutil
+import uuid
 import yt_dlp
 from typing import Optional
 
@@ -15,6 +16,20 @@ def _find_ffmpeg_path() -> Optional[str]:
         return os.path.dirname(paths[0])
     except Exception:
         return None
+
+
+DOWNLOAD_SOCKET_TIMEOUT = 20
+DOWNLOAD_MAX_BYTES = 2 * 1024 ** 3  # 单文件上限 2GB，避免被用作大文件代理
+
+# 所有 yt-dlp 调用共用的基础选项：限制网络等待，避免上游挂起长期占用线程
+_COMMON_YDL_OPTS = {
+    "quiet": True,
+    "no_warnings": True,
+    "noplaylist": True,
+    "socket_timeout": DOWNLOAD_SOCKET_TIMEOUT,
+    "retries": 2,
+    "fragment_retries": 2,
+}
 
 
 class VideoDownloader:
@@ -51,13 +66,23 @@ class VideoDownloader:
             return f"{hours}:{minutes:02d}:{secs:02d}"
         return f"{minutes}:{secs:02d}"
 
+    def _cleanup_partial(self, token: str) -> None:
+        """下载失败时清理该次任务残留的临时文件（含 .part）"""
+        try:
+            for name in os.listdir(self.DOWNLOAD_DIR):
+                if f"-{token}." in name:
+                    try:
+                        os.remove(os.path.join(self.DOWNLOAD_DIR, name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
     def parse_video(self, url: str) -> dict:
         """解析视频信息，不下载文件"""
         ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
+            **_COMMON_YDL_OPTS,
             "extract_flat": False,
-            "noplaylist": True,
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -90,7 +115,7 @@ class VideoDownloader:
         if not raw_formats:
             return []
 
-        seen = set()
+        seen = {}
         results = []
 
         for f in raw_formats:
@@ -106,21 +131,19 @@ class VideoDownloader:
                 continue
 
             resolution = f"{f.get('width', '?')}x{height}" if height else "未知"
+            height_label = f"{height}p" if height else "未知画质"
             filesize = f.get("filesize") or f.get("filesize_approx")
             size_label = self._format_filesize(filesize)
+            codec = (vcodec or "").split(".")[0]
 
             if has_audio:
-                label = f"{height}p {ext.upper()} ({size_label})"
-                key = (height, ext, "av")
+                label = f"{height_label} {ext.upper()} ({size_label})"
+                key = (height, ext, "av", codec)
             else:
-                label = f"{height}p {ext.upper()} (仅视频, {size_label})"
-                key = (height, ext, "v")
+                label = f"{height_label} {ext.upper()} (仅视频, {size_label})"
+                key = (height, ext, "v", codec)
 
-            if key in seen:
-                continue
-            seen.add(key)
-
-            results.append({
+            candidate = {
                 "format_id": f.get("format_id", ""),
                 "ext": ext,
                 "resolution": resolution,
@@ -131,16 +154,26 @@ class VideoDownloader:
                 "acodec": acodec if has_audio else None,
                 "has_audio": has_audio,
                 "label": label,
-            })
+            }
+
+            if key in seen:
+                # 同分辨率同编码只保留体积更大的版本，避免默认落到最低码率
+                idx = seen[key]
+                if (filesize or 0) > (results[idx]["filesize"] or 0):
+                    results[idx] = candidate
+                continue
+            seen[key] = len(results)
+            results.append(candidate)
 
         results.sort(key=lambda x: x["height"], reverse=True)
 
-        if not any(r["has_audio"] for r in results) and results:
+        # 存在仅视频的分离流时提供合并项：YouTube 等平台高清画质必须合并音频才能播放
+        if self.has_ffmpeg and any(not r["has_audio"] for r in results) and results:
             best_video = results[0]
             merged = {
                 **best_video,
                 "format_id": f"bestvideo+bestaudio/best",
-                "label": f"{best_video['height']}p 最佳 (视频+音频合并)",
+                "label": f"{best_video['height']}p 最佳 (视频+音频合并)" if best_video['height'] else "最佳画质 (视频+音频合并)",
                 "has_audio": True,
                 "acodec": "merged",
             }
@@ -153,55 +186,71 @@ class VideoDownloader:
         if not self.has_ffmpeg and "+" in format_id:
             format_id = "best"
 
+        # 每次下载使用唯一文件名，避免并发同名冲突，也便于响应结束后安全删除
+        token = uuid.uuid4().hex[:8]
+
+        def _check_size(d):
+            if (d.get("downloaded_bytes") or 0) > DOWNLOAD_MAX_BYTES:
+                raise ValueError("文件超过 2GB 大小上限")
+
         ydl_opts = {
+            **_COMMON_YDL_OPTS,
             "format": format_id,
-            "outtmpl": os.path.join(self.DOWNLOAD_DIR, "%(title)s.%(ext)s"),
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
+            "outtmpl": os.path.join(self.DOWNLOAD_DIR, f"%(title).80s-%(id)s-{token}.%(ext)s"),
+            "max_filesize": DOWNLOAD_MAX_BYTES,
+            "progress_hooks": [_check_size],
         }
 
         if self.has_ffmpeg:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_path
             ydl_opts["merge_output_format"] = "mp4"
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        prepared = ""
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                # prepare_filename 依赖 ydl 内部状态，必须在 with 内调用
+                if info:
+                    prepared = ydl.prepare_filename(info)
+        except Exception:
+            self._cleanup_partial(token)
+            raise
 
         if not info:
             raise ValueError("下载失败")
 
         title = self._sanitize_filename(info.get("title", "video"))
         ext = info.get("ext", "mp4")
-        filename = f"{title}.{ext}"
-        filepath = os.path.join(self.DOWNLOAD_DIR, filename)
+        filepath = ""
 
-        if not os.path.exists(filepath):
-            prepared = ydl.prepare_filename(info)
-            if os.path.exists(prepared):
-                filepath = prepared
-                filename = os.path.basename(prepared)
-            else:
-                for f in os.listdir(self.DOWNLOAD_DIR):
-                    if title in f:
-                        filepath = os.path.join(self.DOWNLOAD_DIR, f)
-                        filename = f
-                        break
+        # 只认本次 token 生成的成品文件，排除 .part/.ytdl/.temp 等中间文件
+        candidates = [
+            os.path.join(self.DOWNLOAD_DIR, f)
+            for f in os.listdir(self.DOWNLOAD_DIR)
+            if f"-{token}." in f and not f.endswith((".part", ".ytdl", ".temp"))
+        ]
+        if candidates:
+            # 合流时可能同时残留视频/音频分片，取体积最大的成品
+            filepath = max(candidates, key=os.path.getsize)
+        elif prepared and os.path.exists(prepared):
+            filepath = prepared
+        else:
+            filepath = os.path.join(self.DOWNLOAD_DIR, f"{title}.{ext}")
 
+        # 以实际落盘文件后缀为准（合流后可能变为 mp4）
+        actual_ext = os.path.splitext(filepath)[1].lstrip(".") or ext
         return {
             "filepath": filepath,
-            "filename": filename,
+            "filename": f"{title}.{actual_ext}",
             "title": info.get("title", "video"),
-            "ext": ext,
+            "ext": actual_ext,
         }
 
     def get_direct_url(self, url: str, format_id: str) -> dict:
         """获取视频直链"""
         ydl_opts = {
+            **_COMMON_YDL_OPTS,
             "format": format_id,
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
         }
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -211,17 +260,26 @@ class VideoDownloader:
             raise ValueError("无法获取直链")
 
         direct_url = info.get("url")
+        ext = info.get("ext", "mp4")
         if not direct_url:
-            requested = info.get("requested_formats")
-            if requested and len(requested) > 0:
-                direct_url = requested[0].get("url")
+            requested = info.get("requested_formats") or []
+            # 只有同时包含音视频的单一格式才能直接播放；分离流会导致无声或无法播放
+            muxed = [
+                f for f in requested
+                if (f.get("vcodec") or "none") != "none"
+                and (f.get("acodec") or "none") != "none"
+                and f.get("url")
+            ]
+            if muxed:
+                direct_url = muxed[0].get("url")
+                ext = muxed[0].get("ext", ext)
 
         if not direct_url:
-            raise ValueError("该视频不支持直链下载，请使用服务端下载模式")
+            raise ValueError("该清晰度为视频/音频分离流，直链无法直接播放，请使用服务端下载")
 
         return {
             "direct_url": direct_url,
-            "ext": info.get("ext", "mp4"),
+            "ext": ext,
             "filesize": info.get("filesize") or info.get("filesize_approx"),
             "title": info.get("title", "video"),
         }

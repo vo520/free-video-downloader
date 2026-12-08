@@ -89,19 +89,35 @@
       <div class="mt-6 flex flex-col items-stretch gap-3">
         <button
           @click="$emit('download', selectedFormat)"
-          :disabled="!selectedFormat || downloading"
+          :disabled="!selectedFormat"
           class="w-full inline-flex items-center justify-center gap-2 h-12 px-10 rounded-full bg-primary hover:bg-primary-dark text-white font-medium text-base transition-all disabled:opacity-50 disabled:cursor-not-allowed shadow-md hover:shadow-lg cursor-pointer"
         >
-          <svg v-if="downloading" class="animate-spin w-5 h-5" fill="none" viewBox="0 0 24 24">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-          </svg>
-          <svg v-else class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
               d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
           </svg>
-          {{ downloading ? '下载中，请稍候...' : '立即下载' }}
+          立即下载
         </button>
+        <!-- 复制直链 -->
+        <button
+          @click="handleCopyDirectUrl"
+          :disabled="!selectedFormat || directLoading"
+          class="w-full inline-flex items-center justify-center gap-2 h-11 px-8 rounded-full border border-border text-text-secondary hover:text-primary hover:border-primary/50 bg-white font-medium text-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+        >
+          <svg v-if="directLoading" class="animate-spin w-4 h-4" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+          </svg>
+          <svg v-else class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+              d="M13.828 10.172a4 4 0 010 5.656l-4 4a4 4 0 01-5.656-5.656l1.5-1.5m9.156-2.828a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.5-1.5" />
+          </svg>
+          {{ directButtonText }}
+        </button>
+        <span v-if="directError" class="text-xs text-red-500 text-center">{{ directError }}</span>
+        <span v-if="!isDouyin" class="text-xs text-text-muted text-center">
+          部分平台（B 站 / YouTube 等）直链需要请求头，无法播放时请用「立即下载」
+        </span>
         <!-- AI 总结按钮（重新总结） -->
         <button
           @click="$emit('summarize')"
@@ -127,14 +143,17 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, onBeforeUnmount } from 'vue'
+import { getDirectUrl } from '../api/video'
 
 const props = defineProps({
   video: { type: Object, required: true },
-  downloading: Boolean,
+  videoUrl: { type: String, default: '' },
   summarizing: Boolean,
 })
 defineEmits(['download', 'summarize'])
+
+const isDouyin = computed(() => (props.video.platform || '').includes('抖音'))
 
 const thumbnailUrl = computed(() => {
   if (!props.video.thumbnail) return ''
@@ -155,5 +174,79 @@ function formatViewCount(count) {
   if (count >= 100000000) return (count / 100000000).toFixed(1) + '亿'
   if (count >= 10000) return (count / 10000).toFixed(1) + '万'
   return count.toLocaleString()
+}
+
+// ===== 复制直链 =====
+const directLoading = ref(false)
+const copied = ref(false)
+const directError = ref('')
+let copyTimer = null
+// 组件卸载或重复点击时取消在途请求，避免响应回写已销毁组件
+let directController = null
+
+onBeforeUnmount(() => {
+  directController?.abort()
+  clearTimeout(copyTimer)
+})
+
+const directButtonText = computed(() => {
+  if (directLoading.value) return '获取直链中...'
+  if (copied.value) return '已复制到剪贴板'
+  return '复制直链'
+})
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 非安全上下文降级到 execCommand
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
+async function handleCopyDirectUrl() {
+  if (!props.videoUrl || !selectedFormat.value) return
+  directController?.abort()
+  const controller = new AbortController()
+  directController = controller
+  directLoading.value = true
+  directError.value = ''
+  try {
+    const res = await getDirectUrl(props.videoUrl, selectedFormat.value, { signal: controller.signal })
+    const url = res?.data?.direct_url
+    if (!res?.success || !url) throw new Error(res?.error || '未获取到直链')
+
+    const ok = await copyText(url)
+    if (!ok) throw new Error('复制失败，请手动复制')
+
+    copied.value = true
+    clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => { copied.value = false }, 2000)
+  } catch (err) {
+    // 主动取消不算错误，静默返回
+    if (err?.code === 'ERR_CANCELED') return
+    directError.value = err.response?.data?.detail?.error
+      || err.response?.data?.detail
+      || err.message
+      || '获取直链失败'
+  } finally {
+    // 仅最新一次请求负责复位 loading，避免旧请求取消时误关新请求的加载态
+    if (directController === controller) directLoading.value = false
+  }
 }
 </script>

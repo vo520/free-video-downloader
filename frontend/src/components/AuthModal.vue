@@ -88,7 +88,7 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { register, login } from '../api/auth'
 
 const props = defineProps({
@@ -104,6 +104,17 @@ const password = ref('')
 const showPassword = ref(false)
 const submitting = ref(false)
 const error = ref('')
+
+watch(() => props.initialMode, (val) => {
+  isLogin.value = val === 'login'
+})
+
+watch(() => props.visible, (val) => {
+  if (val) {
+    isLogin.value = props.initialMode === 'login'
+    error.value = ''
+  }
+})
 
 function toggleMode() {
   isLogin.value = !isLogin.value

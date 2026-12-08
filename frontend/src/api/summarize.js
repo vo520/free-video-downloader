@@ -23,38 +23,54 @@ async function handleSSEStream(response, callbacks) {
     currentEvent = ''
   }
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
+  function handleLine(rawLine) {
+    // 兼容服务端使用 \r\n 换行的 SSE
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (line === '') {
+      dispatch()
+      return
+    }
 
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() || ''
+    if (line.startsWith(':')) return
 
-    for (const line of lines) {
-      if (line === '') {
-        dispatch()
-        continue
-      }
+    const colonIdx = line.indexOf(':')
+    if (colonIdx < 0) return
 
-      if (line.startsWith(':')) continue
+    const field = line.slice(0, colonIdx)
+    let val = line.slice(colonIdx + 1)
+    if (val.startsWith(' ')) val = val.slice(1)
 
-      const colonIdx = line.indexOf(':')
-      if (colonIdx < 0) continue
-
-      const field = line.slice(0, colonIdx)
-      let val = line.slice(colonIdx + 1)
-      if (val.startsWith(' ')) val = val.slice(1)
-
-      if (field === 'event') {
-        currentEvent = val
-      } else if (field === 'data') {
-        hasData = true
-        dataLines.push(val)
-      }
+    if (field === 'event') {
+      currentEvent = val
+    } else if (field === 'data') {
+      hasData = true
+      dataLines.push(val)
     }
   }
-  dispatch()
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const rawLine of lines) handleLine(rawLine)
+    }
+    // 服务端尾部未带换行时，把残留内容也作为最后一行处理
+    buffer += decoder.decode()
+    if (buffer) handleLine(buffer)
+    dispatch()
+  } finally {
+    // 提前退出（异常/回调中断）时主动释放连接，避免流悬挂
+    try {
+      await reader.cancel()
+    } catch (e) {
+      // 流已关闭
+    }
+  }
 }
 
 function authHeaders() {
@@ -64,30 +80,42 @@ function authHeaders() {
   return headers
 }
 
-export async function summarizeVideo(url, language = 'zh', callbacks = {}) {
+async function ensureOk(response) {
+  if (response.ok) return
+  let detail = ''
+  try {
+    const data = await response.json()
+    detail = data.detail || data.message || ''
+  } catch (e) {
+    // 非 JSON 错误响应
+  }
+  const error = new Error(typeof detail === 'string' && detail ? detail : `请求失败: ${response.status}`)
+  // 保留 HTTP 状态码，调用方可据此区分登录过期与普通错误
+  error.status = response.status
+  throw error
+}
+
+export async function summarizeVideo(url, language = 'zh', callbacks = {}, options = {}) {
   const response = await fetch('/api/summarize', {
     method: 'POST',
     headers: authHeaders(),
     body: JSON.stringify({ url, language }),
+    signal: options.signal,
   })
 
-  if (!response.ok) {
-    throw new Error(`请求失败: ${response.status}`)
-  }
-
+  await ensureOk(response)
   await handleSSEStream(response, callbacks)
 }
 
-export async function chatWithVideo(url, question, subtitleText = '', callbacks = {}) {
+export async function chatWithVideo(url, question, callbacks = {}, options = {}) {
   const response = await fetch('/api/chat', {
     method: 'POST',
     headers: authHeaders(),
-    body: JSON.stringify({ url, question, subtitle_text: subtitleText }),
+    // 字幕由服务端缓存/抓取，客户端不再上传，避免接口被当作通用模型代理
+    body: JSON.stringify({ url, question }),
+    signal: options.signal,
   })
 
-  if (!response.ok) {
-    throw new Error(`请求失败: ${response.status}`)
-  }
-
+  await ensureOk(response)
   await handleSSEStream(response, callbacks)
 }

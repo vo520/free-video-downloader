@@ -1,9 +1,35 @@
 import os
+import logging
 import sqlite3
 from datetime import datetime, timezone
 from contextlib import contextmanager
+from zoneinfo import ZoneInfo
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "data", "app.db")
+logger = logging.getLogger("database")
+
+# 额度按东八区自然日计算；运行环境缺少 tzdata 时回退 UTC
+try:
+    _BIZ_TZ = ZoneInfo("Asia/Shanghai")
+except Exception:
+    _BIZ_TZ = timezone.utc
+
+
+def parse_iso_datetime(value):
+    """解析 ISO 时间字符串；naive 时间按 UTC 处理，非法值返回 None。"""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _today_str() -> str:
+    return datetime.now(_BIZ_TZ).strftime("%Y-%m-%d")
 
 
 def get_db_path():
@@ -13,10 +39,12 @@ def get_db_path():
 
 @contextmanager
 def get_db():
-    conn = sqlite3.connect(get_db_path())
+    # SQLite 默认 5s 忙等待，并发写（webhook/额度/订单）时容易直接抛 database is locked
+    conn = sqlite3.connect(get_db_path(), timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=10000")
     try:
         yield conn
         conn.commit()
@@ -25,6 +53,35 @@ def get_db():
         raise
     finally:
         conn.close()
+
+
+def _ensure_columns(conn):
+    """为已存在的老库补齐新增字段（CREATE TABLE IF NOT EXISTS 不会修改旧表结构）"""
+    required = {
+        "users": {
+            "is_vip": "INTEGER DEFAULT 0",
+            "vip_expire_at": "TEXT",
+            "daily_summary_count": "INTEGER DEFAULT 0",
+            "last_summary_date": "TEXT",
+            "created_at": "TEXT",
+            "updated_at": "TEXT",
+        },
+        "orders": {
+            "currency": "TEXT DEFAULT 'cny'",
+            "status": "TEXT DEFAULT 'pending'",
+            "plan_type": "TEXT DEFAULT 'monthly'",
+            "stripe_session_id": "TEXT",
+            "stripe_payment_intent_id": "TEXT",
+            "paid_at": "TEXT",
+            "created_at": "TEXT",
+            "updated_at": "TEXT",
+        },
+    }
+    for table, columns in required.items():
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, ddl in columns.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
 
 
 def init_db():
@@ -58,7 +115,10 @@ def init_db():
                 updated_at TEXT DEFAULT (datetime('now')),
                 FOREIGN KEY (user_id) REFERENCES users(id)
             );
-
+        """)
+        # 老库补列必须先于建索引，否则索引引用的新列在老表上不存在会直接报错
+        _ensure_columns(conn)
+        conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
             CREATE INDEX IF NOT EXISTS idx_orders_user_id ON orders(user_id);
             CREATE INDEX IF NOT EXISTS idx_orders_order_no ON orders(order_no);
@@ -71,7 +131,10 @@ FREE_DAILY_SUMMARY_LIMIT = 3
 
 def get_user_by_email(email: str) -> dict | None:
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        # 邮箱不区分大小写，兼容历史数据
+        row = conn.execute(
+            "SELECT * FROM users WHERE email = ? COLLATE NOCASE", (email,)
+        ).fetchone()
         return dict(row) if row else None
 
 
@@ -90,38 +153,83 @@ def create_user(email: str, password_hash: str) -> dict:
         return {"id": cursor.lastrowid, "email": email}
 
 
-def check_and_increment_summary(user_id: int) -> tuple[bool, int]:
+def _is_vip_active(user: sqlite3.Row) -> bool:
+    if not user["is_vip"] or not user["vip_expire_at"]:
+        return False
+    expire = parse_iso_datetime(user["vip_expire_at"])
+    return expire is not None and expire > datetime.now(timezone.utc)
+
+
+def reserve_summary_usage(user_id: int) -> tuple[bool, int]:
     """
-    检查用户是否可以使用 AI 总结，并自增计数。
-    返回 (allowed, remaining_count)
+    原子预占一次 AI 使用额度，返回 (allowed, remaining_count)。
+    VIP 不计数，返回 (True, -1)。
+    预占成功后若生成失败，可调用 release_summary_usage 归还。
     """
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today = _today_str()
     with get_db() as conn:
         user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if not user:
             return False, 0
 
-        if user["is_vip"] and user["vip_expire_at"]:
-            expire = datetime.fromisoformat(user["vip_expire_at"])
-            if expire > datetime.now(timezone.utc):
-                return True, -1  # -1 means unlimited
+        if _is_vip_active(user):
+            return True, -1  # -1 means unlimited
 
-        if user["last_summary_date"] != today:
-            conn.execute(
-                "UPDATE users SET daily_summary_count = 1, last_summary_date = ? WHERE id = ?",
-                (today, user_id),
-            )
-            return True, FREE_DAILY_SUMMARY_LIMIT - 1
-
-        current = user["daily_summary_count"]
-        if current >= FREE_DAILY_SUMMARY_LIMIT:
+        cursor = conn.execute(
+            """
+            UPDATE users
+            SET daily_summary_count = CASE
+                    WHEN last_summary_date = ? THEN daily_summary_count + 1
+                    ELSE 1
+                END,
+                last_summary_date = ?
+            WHERE id = ?
+              AND (
+                    last_summary_date IS NULL
+                    OR last_summary_date <> ?
+                    OR daily_summary_count < ?
+              )
+            """,
+            (today, today, user_id, today, FREE_DAILY_SUMMARY_LIMIT),
+        )
+        if cursor.rowcount == 0:
             return False, 0
 
+        row = conn.execute(
+            "SELECT daily_summary_count FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        used = row["daily_summary_count"] if row else FREE_DAILY_SUMMARY_LIMIT
+        return True, max(0, FREE_DAILY_SUMMARY_LIMIT - used)
+
+
+def release_summary_usage(user_id: int) -> None:
+    """生成失败时归还一次已预占的额度（VIP 与跨天不处理）。"""
+    today = _today_str()
+    with get_db() as conn:
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user or _is_vip_active(user) or user["last_summary_date"] != today:
+            return
         conn.execute(
-            "UPDATE users SET daily_summary_count = daily_summary_count + 1 WHERE id = ?",
+            """UPDATE users
+               SET daily_summary_count = CASE
+                       WHEN daily_summary_count > 0 THEN daily_summary_count - 1
+                       ELSE 0
+                   END
+               WHERE id = ?""",
             (user_id,),
         )
-        return True, FREE_DAILY_SUMMARY_LIMIT - current - 1
+
+
+def get_summary_remaining(user_id: int) -> int:
+    """只读查询剩余额度：VIP 返回 -1，免费用户返回当日剩余次数。"""
+    with get_db() as conn:
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            return 0
+        if _is_vip_active(user):
+            return -1
+        used = user["daily_summary_count"] if user["last_summary_date"] == _today_str() else 0
+        return max(0, FREE_DAILY_SUMMARY_LIMIT - (used or 0))
 
 
 def create_order(user_id: int, order_no: str, amount: int, currency: str = "cny", plan_type: str = "monthly") -> dict:
@@ -141,47 +249,109 @@ def update_order_stripe_session(order_no: str, session_id: str):
         )
 
 
-def complete_order(session_id: str, payment_intent_id: str) -> dict | None:
+def delete_order_by_no(order_no: str) -> None:
+    """Stripe 会话创建失败时清理刚写入的 pending 订单"""
+    with get_db() as conn:
+        conn.execute(
+            "DELETE FROM orders WHERE order_no = ? AND status = 'pending'",
+            (order_no,),
+        )
+
+
+def reject_order(order_no: str) -> None:
+    """已扣款但套餐/金额校验不通过时标记订单，便于人工对账"""
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE orders SET status = 'rejected', updated_at = datetime('now') "
+            "WHERE order_no = ? AND status = 'pending'",
+            (order_no,),
+        )
+
+
+def _mark_order_pending_as(order_no: str, status: str) -> None:
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE orders SET status = ?, updated_at = datetime('now') "
+            "WHERE order_no = ? AND status = 'pending'",
+            (status, order_no),
+        )
+
+
+def mark_order_failed(order_no: str) -> None:
+    """Stripe 异步支付失败：仅把仍是 pending 的订单标记为 failed"""
+    _mark_order_pending_as(order_no, "failed")
+
+
+def mark_order_expired(order_no: str) -> None:
+    """Stripe 会话过期：仅把仍是 pending 的订单标记为 expired"""
+    _mark_order_pending_as(order_no, "expired")
+
+
+def complete_order(
+    session_id: str,
+    payment_intent_id: str,
+    amount: int | None = None,
+    currency: str | None = None,
+) -> dict | None:
     """
     支付完成时更新订单状态、激活 VIP。
-    使用事务保证幂等：只有 pending 状态的订单才会被更新。
+    幂等性由单条条件 UPDATE 保证：并发/重复 webhook 只有一个能把 pending 改成 paid，
+    其余请求 rowcount=0 直接返回 None，不会重复续期。
+    amount / currency 为 Stripe 实际收款金额（最小货币单位）与币种，用于对账回写。
     """
     with get_db() as conn:
-        order = conn.execute(
-            "SELECT * FROM orders WHERE stripe_session_id = ? AND status = 'pending'",
-            (session_id,),
-        ).fetchone()
+        now = datetime.now(timezone.utc).isoformat()
 
+        # 先做条件更新抢占订单，避免 SELECT 后再 UPDATE 的并发窗口
+        set_clauses = [
+            "status = 'paid'",
+            "stripe_payment_intent_id = ?",
+            "paid_at = ?",
+            "updated_at = ?",
+        ]
+        params = [payment_intent_id, now, now]
+        if amount is not None:
+            set_clauses.append("amount = ?")
+            params.append(amount)
+        if currency:
+            set_clauses.append("currency = ?")
+            params.append(currency)
+        params.append(session_id)
+
+        cursor = conn.execute(
+            f"UPDATE orders SET {', '.join(set_clauses)} "
+            "WHERE stripe_session_id = ? AND status = 'pending'",
+            params,
+        )
+        if cursor.rowcount == 0:
+            return None
+
+        order = conn.execute(
+            "SELECT * FROM orders WHERE stripe_session_id = ?", (session_id,)
+        ).fetchone()
         if not order:
             return None
 
-        now = datetime.now(timezone.utc).isoformat()
-
         from dateutil.relativedelta import relativedelta
+
         user = conn.execute("SELECT * FROM users WHERE id = ?", (order["user_id"],)).fetchone()
+        if not user:
+            # 订单已置为 paid 但用户不存在：必须留痕，便于人工对账与退款
+            logger.error(
+                "订单 %s 已支付但用户 %s 不存在，需人工对账",
+                order["order_no"], order["user_id"],
+            )
+            return None
 
-        current_expire = None
-        if user["vip_expire_at"]:
-            try:
-                current_expire = datetime.fromisoformat(user["vip_expire_at"])
-            except ValueError:
-                pass
-
+        current_expire = parse_iso_datetime(user["vip_expire_at"])
         base_time = datetime.now(timezone.utc)
         if current_expire and current_expire > base_time:
             base_time = current_expire
 
-        if order["plan_type"] == "monthly":
-            new_expire = base_time + relativedelta(months=1)
-        elif order["plan_type"] == "yearly":
+        if order["plan_type"] == "yearly":
             new_expire = base_time + relativedelta(years=1)
         else:
             new_expire = base_time + relativedelta(months=1)
-
-        conn.execute(
-            "UPDATE orders SET status = 'paid', stripe_payment_intent_id = ?, paid_at = ?, updated_at = ? WHERE id = ?",
-            (payment_intent_id, now, now, order["id"]),
-        )
 
         conn.execute(
             "UPDATE users SET is_vip = 1, vip_expire_at = ?, updated_at = ? WHERE id = ?",
@@ -197,10 +367,22 @@ def get_order_by_no(order_no: str) -> dict | None:
         return dict(row) if row else None
 
 
-def get_user_orders(user_id: int) -> list[dict]:
+def get_order_by_session_id(session_id: str) -> dict | None:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT * FROM orders WHERE stripe_session_id = ?", (session_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def get_user_orders(user_id: int, limit: int = 50, offset: int = 0) -> list[dict]:
+    """分页查询用户订单：默认 50 条，单次最多 100 条，避免历史订单无限增长拖慢响应"""
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset))
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC",
-            (user_id,),
+            "SELECT * FROM orders WHERE user_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            (user_id, limit, offset),
         ).fetchall()
         return [dict(r) for r in rows]

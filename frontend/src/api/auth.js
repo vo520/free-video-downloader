@@ -35,7 +35,7 @@ function authHeaders() {
 }
 
 export async function register(email, password) {
-  const res = await axios.post('/api/auth/register', { email, password })
+  const res = await axios.post('/api/auth/register', { email, password }, { timeout: 30000 })
   const { token, user } = res.data.data
   setToken(token)
   saveUser(user)
@@ -43,7 +43,7 @@ export async function register(email, password) {
 }
 
 export async function login(email, password) {
-  const res = await axios.post('/api/auth/login', { email, password })
+  const res = await axios.post('/api/auth/login', { email, password }, { timeout: 30000 })
   const { token, user } = res.data.data
   setToken(token)
   saveUser(user)
@@ -51,7 +51,7 @@ export async function login(email, password) {
 }
 
 export async function fetchMe() {
-  const res = await axios.get('/api/auth/me', { headers: authHeaders() })
+  const res = await axios.get('/api/auth/me', { headers: authHeaders(), timeout: 30000 })
   const user = res.data.data
   saveUser(user)
   return user

@@ -44,7 +44,7 @@
             <!-- 免费用户剩余次数提示 -->
             <div v-if="quotaInfo && quotaInfo.remaining >= 0 && !loading" class="mt-4 p-3 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-between">
               <span class="text-sm text-blue-700">
-                今日剩余 AI 总结次数：<strong>{{ quotaInfo.remaining }}</strong> / {{ quotaInfo.limit }}
+                今日剩余 AI 次数：<strong>{{ quotaInfo.remaining }}</strong> / {{ quotaInfo.limit }}
               </span>
               <button v-if="quotaInfo.remaining <= 1" @click="emit('need-vip')" class="text-xs font-medium text-primary hover:underline cursor-pointer">
                 升级 VIP 无限使用
@@ -275,9 +275,11 @@
 <script setup>
 import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { marked } from 'marked'
+import DOMPurify from 'dompurify'
 import { Transformer } from 'markmap-lib'
 import { Markmap } from 'markmap-view'
 import { summarizeVideo, chatWithVideo } from '../api/summarize.js'
+import { removeToken } from '../api/auth.js'
 
 const props = defineProps({
   videoUrl: { type: String, required: true },
@@ -334,8 +336,14 @@ watch(loading, (val) => {
   emit('loading-change', val)
 })
 
-watch(summaryText, (val) => {
-  renderedSummary.value = renderMarkdown(val)
+// 流式 token 逐个追加，节流后再整体渲染，避免每个 token 都做一次全量 marked + 净化
+let summaryRenderTimer = null
+watch(summaryText, () => {
+  if (summaryRenderTimer) return
+  summaryRenderTimer = setTimeout(() => {
+    summaryRenderTimer = null
+    renderedSummary.value = renderMarkdown(summaryText.value)
+  }, 120)
 })
 
 watch(mindmapMarkdown, async (val) => {
@@ -347,12 +355,22 @@ watch(mindmapMarkdown, async (val) => {
 
 function renderMarkdown(text) {
   if (!text) return ''
-  return marked.parse(text)
+  // 模型输出与字幕内容不可信，渲染前必须净化，防止 XSS
+  return DOMPurify.sanitize(marked.parse(text))
 }
 
 function renderMindmap(md) {
   if (!mindmapSvg.value) return
   try {
+    // 重新渲染前销毁旧实例，避免 resize 监听与 DOM 引用累积
+    if (markmapInstance) {
+      try {
+        markmapInstance.destroy()
+      } catch (e) {
+        // 实例已失效
+      }
+      markmapInstance = null
+    }
     mindmapSvg.value.innerHTML = ''
     const transformer = new Transformer()
     const { root } = transformer.transform(md)
@@ -412,7 +430,12 @@ function buildExportableSvg() {
   })
 
   cloned.querySelectorAll('foreignObject').forEach(fo => {
-    const textContent = fo.textContent?.trim() || ''
+    // markmap 的多行节点由多个 <div> 组成，直接 textContent 会把各行拼成一段
+    const lines = Array.from(fo.querySelectorAll('div'))
+      .filter(d => !d.querySelector('div'))
+      .map(d => (d.textContent || '').trim())
+      .filter(Boolean)
+    const textContent = lines.length ? lines.join(' ') : (fo.textContent?.trim() || '')
     if (!textContent) { fo.remove(); return }
 
     const x = parseFloat(fo.getAttribute('x')) || 0
@@ -508,7 +531,13 @@ async function downloadMindmapPng() {
   if (!exportSvg) return
 
   const { vw, vh } = setFullViewBox(exportSvg)
-  const scale = Math.max(4, Math.ceil(3840 / vw))
+  // 限制画布单边尺寸：超大思维导图按比例缩小，避免分配数百 MB 画布导致页面崩溃
+  const MAX_CANVAS_SIDE = 4096
+  const scale = Math.min(
+    Math.max(4, Math.ceil(3840 / vw)),
+    MAX_CANVAS_SIDE / Math.max(1, vw),
+    MAX_CANVAS_SIDE / Math.max(1, vh),
+  )
 
   let svgString = serializeSvg(exportSvg)
 
@@ -606,19 +635,25 @@ function segmentsToTxt(segments) {
   return segments.map((seg) => seg.text).join('\n')
 }
 
+function splitTimeParts(seconds) {
+  // 先换算成整数毫秒，避免 (seconds % 1) * 1000 四舍五入得到 1000
+  const totalMs = Math.max(0, Math.round(Number(seconds) * 1000))
+  const totalSec = Math.floor(totalMs / 1000)
+  return {
+    h: Math.floor(totalSec / 3600),
+    m: Math.floor((totalSec % 3600) / 60),
+    s: totalSec % 60,
+    ms: totalMs % 1000,
+  }
+}
+
 function formatSrtTime(seconds) {
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  const s = Math.floor(seconds % 60)
-  const ms = Math.round((seconds % 1) * 1000)
+  const { h, m, s, ms } = splitTimeParts(seconds)
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`
 }
 
 function formatVttTime(seconds) {
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  const s = Math.floor(seconds % 60)
-  const ms = Math.round((seconds % 1) * 1000)
+  const { h, m, s, ms } = splitTimeParts(seconds)
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`
 }
 
@@ -635,7 +670,8 @@ function triggerDownload(blob, filename) {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  // 立即 revoke 会让 Firefox/Safari 取消尚未开始的下载，延迟释放更稳妥
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function handleClickOutside(e) {
@@ -646,13 +682,23 @@ function handleClickOutside(e) {
 
 const quotaInfo = ref(null)
 
+// 组件卸载或重新发起时中断未完成的 SSE 连接，避免断开后仍继续生成消耗额度
+let summarizeController = null
+let chatController = null
+
 async function startSummarize() {
+  if (summarizeController) summarizeController.abort()
+  summarizeController = new AbortController()
+  const signal = summarizeController.signal
+
   loading.value = true
   summaryText.value = ''
   mindmapMarkdown.value = ''
   quotaInfo.value = null
   loadingMessage.value = '正在提取视频字幕...'
 
+  let settled = false
+  let aborted = false
   try {
     await summarizeVideo(props.videoUrl, 'zh', {
       subtitle: (data) => {
@@ -676,9 +722,11 @@ async function startSummarize() {
         try { quotaInfo.value = JSON.parse(data) } catch {}
       },
       done: () => {
+        settled = true
         loading.value = false
       },
       error: (data) => {
+        settled = true
         loading.value = false
         try {
           const parsed = JSON.parse(data)
@@ -695,10 +743,25 @@ async function startSummarize() {
           alert('总结失败: ' + data)
         }
       },
-    })
+    }, { signal })
   } catch (err) {
+    settled = true
+    if (err.name === 'AbortError') {
+      aborted = true
+    } else if (err.status === 401) {
+      // 携带的 Token 已失效：清理本地登录态并提示重新登录
+      removeToken()
+      emit('need-login')
+    } else {
+      alert('总结请求失败: ' + err.message)
+    }
+  } finally {
+    // SSE 断流时可能收不到 done/error，兜底复位，避免 loading 永久卡住
     loading.value = false
-    alert('总结请求失败: ' + err.message)
+    if (signal.aborted) aborted = true
+    if (!aborted && !settled && !summaryText.value) {
+      alert('连接中断，请重试')
+    }
   }
 }
 
@@ -706,46 +769,76 @@ async function sendQuestion() {
   const question = chatInput.value.trim()
   if (!question || chatLoading.value) return
 
+  if (chatController) chatController.abort()
+  chatController = new AbortController()
+  const signal = chatController.signal
+
   chatInput.value = ''
   chatMessages.value.push({ role: 'user', content: question })
 
   const aiMessage = { role: 'assistant', content: '', loading: true }
   chatMessages.value.push(aiMessage)
+  // 从数组取回响应式代理再修改；直接改原始对象不会触发视图更新，流式内容会一直到结束才出现
+  const aiReply = chatMessages.value[chatMessages.value.length - 1]
   chatLoading.value = true
 
   await nextTick()
   scrollChatToBottom()
 
+  let settled = false
+  let aborted = false
   try {
     await chatWithVideo(
       props.videoUrl,
       question,
-      subtitleData.value.full_text || '',
       {
         answer: (data) => {
-          try { aiMessage.content += JSON.parse(data) } catch { aiMessage.content += data }
+          try { aiReply.content += JSON.parse(data) } catch { aiReply.content += data }
           scrollChatToBottom()
         },
+        quota: (data) => {
+          try { quotaInfo.value = JSON.parse(data) } catch {}
+        },
         done: () => {
-          aiMessage.loading = false
+          settled = true
+          aiReply.loading = false
           chatLoading.value = false
         },
         error: (data) => {
-          aiMessage.loading = false
+          settled = true
+          aiReply.loading = false
           chatLoading.value = false
           try {
             const parsed = JSON.parse(data)
-            aiMessage.content = '❌ ' + (parsed.message || '回答失败')
+            aiReply.content = '❌ ' + (parsed.message || '回答失败')
+            if (parsed.need_login) emit('need-login')
+            if (parsed.need_vip) emit('need-vip')
           } catch (e) {
-            aiMessage.content = '❌ 回答失败'
+            aiReply.content = '❌ 回答失败'
           }
         },
-      }
+      },
+      { signal }
     )
   } catch (err) {
-    aiMessage.loading = false
+    settled = true
+    if (err.name === 'AbortError') {
+      aborted = true
+    } else if (err.status === 401) {
+      removeToken()
+      aiReply.content = '❌ 登录已过期，请重新登录'
+      emit('need-login')
+    } else {
+      aiReply.content = '❌ 请求失败: ' + err.message
+    }
+  } finally {
+    // SSE 断流时可能收不到 done/error，兜底复位，避免 chatLoading 永久卡住
+    aiReply.loading = false
     chatLoading.value = false
-    aiMessage.content = '❌ 请求失败: ' + err.message
+    if (signal.aborted) aborted = true
+    if (!aborted && !settled && !aiReply.content) {
+      aiReply.content = '❌ 连接中断，请重试'
+    }
   }
 }
 
@@ -765,6 +858,20 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (summarizeController) summarizeController.abort()
+  if (chatController) chatController.abort()
+  if (summaryRenderTimer) {
+    clearTimeout(summaryRenderTimer)
+    summaryRenderTimer = null
+  }
+  if (markmapInstance) {
+    try {
+      markmapInstance.destroy()
+    } catch (e) {
+      // 忽略销毁异常，保证卸载流程继续
+    }
+    markmapInstance = null
+  }
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
   document.removeEventListener('click', handleClickOutside)

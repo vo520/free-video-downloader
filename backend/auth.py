@@ -1,5 +1,8 @@
+import logging
 import os
 import re
+import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -7,7 +10,50 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-JWT_SECRET = os.getenv("JWT_SECRET", "saveany-dev-secret-change-in-production")
+logger = logging.getLogger("auth")
+
+
+def _load_jwt_secret() -> str:
+    """
+    优先使用 JWT_SECRET；未配置时把生成的密钥持久化到 data/.jwt_secret。
+    这样多 worker 与重启后仍使用同一密钥，避免出现随机 401。
+    """
+    env_secret = os.getenv("JWT_SECRET")
+    if env_secret:
+        return env_secret
+
+    secret_path = os.path.join(os.path.dirname(__file__), "data", ".jwt_secret")
+    try:
+        os.makedirs(os.path.dirname(secret_path), exist_ok=True)
+        for _ in range(5):
+            try:
+                fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                with open(secret_path, "r", encoding="utf-8") as f:
+                    saved = f.read().strip()
+                if saved:
+                    logger.warning(
+                        "未配置 JWT_SECRET，使用 data/.jwt_secret 中的持久密钥；生产环境请显式配置"
+                    )
+                    return saved
+                # 其他进程刚创建文件但尚未写入，稍后重试
+                time.sleep(0.05)
+                continue
+            generated = secrets.token_urlsafe(32)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(generated)
+            logger.warning(
+                "未配置 JWT_SECRET，已生成密钥并保存到 data/.jwt_secret；生产环境请显式配置"
+            )
+            return generated
+    except OSError as exc:
+        logger.warning("未配置 JWT_SECRET 且无法持久化密钥（%s）", exc)
+
+    logger.warning("未配置 JWT_SECRET，已生成临时随机密钥；重启后所有登录 Token 将失效")
+    return secrets.token_urlsafe(32)
+
+
+JWT_SECRET = _load_jwt_secret()
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 72
 
@@ -19,7 +65,11 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode(), hashed.encode())
+    try:
+        return bcrypt.checkpw(password.encode(), hashed.encode())
+    except (ValueError, TypeError):
+        # bcrypt 4.x 对超过 72 字节的密码会直接抛 ValueError，按验证失败处理
+        return False
 
 
 def create_token(user_id: int, email: str) -> str:
@@ -35,11 +85,17 @@ def create_token(user_id: int, email: str) -> str:
 def decode_token(token: str) -> dict:
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        payload["sub"] = int(payload["sub"])
+        user_id = int(payload["sub"])
+        if user_id <= 0:
+            raise ValueError("invalid sub")
+        payload["sub"] = user_id
         return payload
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token 已过期，请重新登录")
     except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="无效的 Token")
+    except (KeyError, TypeError, ValueError):
+        # 签名合法但 payload 结构异常（缺少 sub 或 sub 不是正整数）
         raise HTTPException(status_code=401, detail="无效的 Token")
 
 
@@ -53,6 +109,9 @@ def validate_password(password: str) -> str | None:
         return "密码长度不能少于 6 位"
     if len(password) > 50:
         return "密码长度不能超过 50 位"
+    # bcrypt 只处理前 72 字节，超出部分会被静默截断
+    if len(password.encode("utf-8")) > 72:
+        return "密码长度超出限制（最多 72 字节，约 24 个汉字）"
     return None
 
 
@@ -69,12 +128,12 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
 
 
 async def get_optional_user(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict | None:
-    """可选登录：已登录返回用户信息，未登录返回 None"""
+    """可选登录：未携带凭证返回 None；携带了无效/过期凭证则 401，避免前端误判为未登录"""
     if not credentials:
         return None
-    try:
-        payload = decode_token(credentials.credentials)
-        from database import get_user_by_id
-        return get_user_by_id(payload["sub"])
-    except HTTPException:
-        return None
+    payload = decode_token(credentials.credentials)
+    from database import get_user_by_id
+    user = get_user_by_id(payload["sub"])
+    if not user:
+        raise HTTPException(status_code=401, detail="用户不存在")
+    return user

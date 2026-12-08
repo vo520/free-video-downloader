@@ -9,7 +9,9 @@ import json
 import hashlib
 import os
 import re
+import threading
 import time
+import uuid
 import logging
 from pathlib import Path
 from typing import Optional
@@ -45,16 +47,17 @@ _URL_PATTERN = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 
 
 def is_douyin_url(url: str) -> bool:
-    """判断是否为抖音链接"""
-    douyin_domains = [
-        "douyin.com", "iesdouyin.com", "v.douyin.com",
-        "www.douyin.com", "m.douyin.com",
-    ]
+    """判断是否为抖音链接（严格匹配域名，避免 douyin.com.evil.com 误判）"""
+    domains = ("douyin.com", "iesdouyin.com")
     try:
-        host = urlparse(url).netloc.lower()
-        return any(d in host for d in douyin_domains)
+        host = (urlparse(url).hostname or "").lower()
+        return any(host == d or host.endswith("." + d) for d in domains)
     except Exception:
         return False
+
+
+class _FileTooLargeError(Exception):
+    """下载文件超过大小上限，不参与重试"""
 
 
 class DouyinParser:
@@ -65,10 +68,19 @@ class DouyinParser:
     def __init__(self, download_dir: str = "downloads"):
         self.download_dir = Path(download_dir)
         self.download_dir.mkdir(parents=True, exist_ok=True)
-        self.session = requests.Session()
-        self.session.headers.update(DEFAULT_HEADERS)
+        self._local = threading.local()
         self.timeout = (10, 30)
         self.max_retries = 3
+
+    @property
+    def session(self) -> requests.Session:
+        """每个线程独立 Session：requests.Session 非线程安全，共享会让 WAF Cookie/连接状态串号"""
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(DEFAULT_HEADERS)
+            self._local.session = sess
+        return sess
 
     def parse(self, url: str) -> dict:
         """解析抖音视频信息，返回统一格式"""
@@ -93,18 +105,43 @@ class DouyinParser:
         if not safe_title:
             safe_title = f"douyin_{video_id}"
 
-        ext = ".mp4" if mode == "video" else ".mp3"
-        filename = f"{safe_title}{ext}"
+        ext = ".mp4" if mode == "video" else self._audio_ext(media_url)
+        # 磁盘文件名加唯一后缀，避免并发同名冲突；返回给用户的文件名保持整洁
+        filename = f"{safe_title}_{uuid.uuid4().hex[:8]}{ext}"
         filepath = self.download_dir / filename
 
         self._download_file(media_url, filepath)
 
         return {
             "filepath": str(filepath),
-            "filename": filename,
+            "filename": f"{safe_title}{ext}",
             "title": title,
             "ext": ext.lstrip("."),
         }
+
+    def get_direct_url(self, url: str, format_id: str = "douyin_nowm") -> dict:
+        """获取抖音直链（无水印视频 / 音频），字段与 yt-dlp 直链接口保持一致"""
+        share_url = self._extract_url(url)
+        resolved_url = self._resolve_redirect(share_url)
+        video_id = self._extract_video_id(resolved_url)
+
+        item_info = self._fetch_item_info(video_id, resolved_url)
+        mode = "audio" if format_id == "douyin_audio" else "video"
+        media_url = self._get_media_url(item_info, mode)
+        title = item_info.get("desc") or f"douyin_{video_id}"
+
+        return {
+            "direct_url": media_url,
+            "ext": "mp4" if mode == "video" else self._audio_ext(media_url).lstrip("."),
+            "filesize": None,
+            "title": title,
+        }
+
+    @staticmethod
+    def _audio_ext(media_url: str) -> str:
+        """按实际音频地址推断扩展名，避免把 m4a/aac 一律命名成 .mp3"""
+        suffix = os.path.splitext(urlparse(media_url).path)[1].lower()
+        return suffix if suffix in {".mp3", ".m4a", ".aac", ".wav", ".ogg"} else ".mp3"
 
     def _extract_url(self, text: str) -> str:
         match = _URL_PATTERN.search(text)
@@ -117,12 +154,16 @@ class DouyinParser:
         """解析短链接重定向"""
         for attempt in range(self.max_retries):
             try:
+                # 只需要重定向后的 URL，用 stream=True 避免把分享页整页 HTML 读进内存
                 resp = self.session.get(
                     share_url, timeout=self.timeout,
-                    allow_redirects=True, headers=DEFAULT_HEADERS,
+                    allow_redirects=True, headers=DEFAULT_HEADERS, stream=True,
                 )
-                resp.raise_for_status()
-                return resp.url
+                try:
+                    resp.raise_for_status()
+                    return resp.url
+                finally:
+                    resp.close()
             except requests.RequestException as e:
                 if attempt == self.max_retries - 1:
                     raise ValueError(f"链接解析失败: {e}")
@@ -182,7 +223,8 @@ class DouyinParser:
     def _fetch_via_share_page(self, video_id: str, resolved_url: str) -> dict:
         """从分享页面 HTML 中解析视频信息"""
         parsed = urlparse(resolved_url)
-        if "iesdouyin.com" in (parsed.netloc or ""):
+        host = (parsed.hostname or "").lower()
+        if host == "iesdouyin.com" or host.endswith(".iesdouyin.com"):
             share_url = resolved_url
         else:
             share_url = f"https://www.iesdouyin.com/share/video/{video_id}/"
@@ -226,7 +268,14 @@ class DouyinParser:
         except (KeyError, ValueError):
             return html
 
-        for candidate in range(1_000_001):
+        deadline = time.monotonic() + 3
+        for candidate in range(200_001):
+            # 每 4096 次检查一次超时，并主动让出 GIL：
+            # 小 buffer 的 sha256 不释放 GIL，纯自旋会卡住事件循环
+            if candidate and candidate % 4096 == 0:
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0)
             digest = hashlib.sha256(prefix + str(candidate).encode()).hexdigest()
             if digest == expected:
                 challenge_data["d"] = base64.b64encode(
@@ -316,8 +365,13 @@ class DouyinParser:
         video_info = item_info.get("video", {})
         play_urls = video_info.get("play_addr", {}).get("url_list", [])
         cover_urls = video_info.get("cover", {}).get("url_list", [])
-        duration = video_info.get("duration", 0)
-        duration_sec = duration // 1000 if duration > 1000 else duration
+        duration_ms = video_info.get("duration_ms")
+        duration = video_info.get("duration", 0) or 0
+        if duration_ms:
+            duration_sec = int(duration_ms) // 1000
+        else:
+            # 抖音接口的 duration 通常是毫秒；极小值兜底按秒处理
+            duration_sec = duration // 1000 if duration > 1000 else duration
 
         formats = []
         if play_urls:
@@ -336,6 +390,22 @@ class DouyinParser:
                 "has_audio": True,
                 "label": f"无水印 MP4 ({height}p)" if height else "无水印 MP4 (原始画质)",
                 "_direct_url": clean_url,
+            })
+
+        audio_urls = item_info.get("music", {}).get("play_url", {}).get("url_list", [])
+        if audio_urls:
+            audio_ext = self._audio_ext(audio_urls[0]).lstrip(".")
+            formats.append({
+                "format_id": "douyin_audio",
+                "ext": audio_ext,
+                "resolution": "音频",
+                "height": 0,
+                "filesize": None,
+                "filesize_approx": None,
+                "vcodec": "none",
+                "acodec": audio_ext,
+                "has_audio": True,
+                "label": f"仅音频 {audio_ext.upper()}",
             })
 
         return {
@@ -363,22 +433,39 @@ class DouyinParser:
         return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
     def _download_file(self, url: str, filepath: Path, chunk_size: int = 64 * 1024):
-        """下载文件到本地"""
+        """下载文件到本地，限制单文件大小并清理失败残留的 .part"""
+        max_bytes = 2 * 1024 ** 3
+        temp_path = filepath.with_suffix(filepath.suffix + ".part")
+
         for attempt in range(self.max_retries):
             try:
-                resp = self.session.get(
+                with self.session.get(
                     url, stream=True, timeout=self.timeout, allow_redirects=True,
-                )
-                resp.raise_for_status()
+                ) as resp:
+                    resp.raise_for_status()
 
-                temp_path = filepath.with_suffix(filepath.suffix + ".part")
-                with temp_path.open("wb") as f:
-                    for chunk in resp.iter_content(chunk_size=chunk_size):
-                        if chunk:
-                            f.write(chunk)
+                    written = 0
+                    with temp_path.open("wb") as f:
+                        for chunk in resp.iter_content(chunk_size=chunk_size):
+                            if chunk:
+                                written += len(chunk)
+                                if written > max_bytes:
+                                    raise _FileTooLargeError("文件超过 2GB 大小上限")
+                                f.write(chunk)
                 temp_path.replace(filepath)
                 return
+            except _FileTooLargeError:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+                # 超限属于确定性错误，重试也不会成功
+                raise ValueError("文件超过 2GB 大小上限")
             except Exception as e:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
                 if attempt == self.max_retries - 1:
                     raise ValueError(f"文件下载失败: {e}")
                 time.sleep(1 * (2 ** attempt))

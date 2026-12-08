@@ -10,20 +10,7 @@ export async function parseVideo(url) {
   return data
 }
 
-export async function getDirectUrl(url, formatId) {
-  const { data } = await api.post('/direct-url', { url, format_id: formatId })
+export async function getDirectUrl(url, formatId, { signal } = {}) {
+  const { data } = await api.post('/direct-url', { url, format_id: formatId }, { signal })
   return data
-}
-
-export function getDownloadUrl() {
-  return '/api/download'
-}
-
-export async function downloadViaServer(url, formatId) {
-  const response = await api.post(
-    '/download',
-    { url, format_id: formatId },
-    { responseType: 'blob', timeout: 600000 }
-  )
-  return response
 }

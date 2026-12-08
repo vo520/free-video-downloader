@@ -38,11 +38,12 @@
             <input
               id="video-url-input"
               v-model="url"
-              type="url"
+              type="text"
+              inputmode="url"
               :placeholder="placeholder"
               class="w-full h-13 sm:h-14 pl-12 pr-4 rounded-full sm:rounded-r-none border border-border bg-white text-base text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary transition-all shadow-sm"
               :disabled="loading"
-              autocomplete="url"
+              autocomplete="off"
             />
           </div>
           <button
@@ -102,18 +103,30 @@ const props = defineProps({
 const emit = defineEmits(['parse'])
 
 const url = ref('')
-const placeholder = 'https://www.youtube.com/watch?v=... 粘贴视频链接'
+const placeholder = '粘贴视频链接或分享文案，例如抖音复制的整段文字'
 
 const examples = [
   { label: 'YouTube', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' },
   { label: 'Bilibili', url: 'https://www.bilibili.com/video/BV1GJ411x7h7' },
-  { label: 'Twitter/X', url: 'https://x.com/elonmusk/status/1234567890' },
+  { label: 'Twitter/X', url: 'https://x.com/jack/status/20' },
 ]
 
 function normalizeUrl(raw) {
-  let u = raw
-  if (u.includes('bilibili.com') && !u.includes('www.bilibili.com')) {
-    u = u.replace('bilibili.com', 'www.bilibili.com')
+  // 支持直接粘贴分享文案，从文本中提取第一个链接
+  const text = raw.trim()
+  const match = text.match(/https?:\/\/[^\s]+/i)
+  if (!match) return text
+
+  let u = match[0].replace(/[)。，、,；;！!？?"'“”‘’（）()【】《》「」『』<>\[\]]+$/, '')
+  // 仅补全裸域名 bilibili.com，避免把 m.bilibili.com 改成 m.www.bilibili.com
+  try {
+    const parsed = new URL(u)
+    if (parsed.hostname === 'bilibili.com') {
+      parsed.hostname = 'www.bilibili.com'
+      u = parsed.toString()
+    }
+  } catch (e) {
+    // 非标准 URL 保持原样交给后端判断
   }
   return u
 }

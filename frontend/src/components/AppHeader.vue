@@ -22,11 +22,11 @@
       <div class="flex items-center gap-3">
         <!-- 未登录 -->
         <template v-if="!user">
-          <button @click="$emit('login')" class="hidden sm:inline-flex items-center px-4 py-2 rounded-full text-sm font-medium text-text-secondary hover:text-primary hover:bg-gray-50 transition-colors cursor-pointer">
+          <button @click="$emit('login')" class="inline-flex items-center px-2.5 sm:px-4 py-2 rounded-full text-sm font-medium text-text-secondary hover:text-primary hover:bg-gray-50 transition-colors cursor-pointer">
             登录
           </button>
-          <button @click="$emit('register')" class="hidden sm:inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-sm font-medium text-white bg-primary hover:bg-blue-600 transition-colors shadow-sm cursor-pointer">
-            免费注册
+          <button @click="$emit('register')" class="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-full text-sm font-medium text-white bg-primary hover:bg-blue-600 transition-colors shadow-sm cursor-pointer">
+            注册
           </button>
         </template>
 
