@@ -93,8 +93,9 @@ class DouyinParser:
         item_info = self._fetch_item_info(video_id, resolved_url)
         return self._build_result(item_info, video_id)
 
-    def download(self, url: str, mode: str = "video") -> dict:
-        """下载抖音视频，返回文件路径"""
+    def download(self, url: str, mode: str = "video", token: str | None = None,
+                 progress_cb=None) -> dict:
+        """下载抖音视频，返回文件路径；progress_cb(stage, percent) 用于旁路进度流"""
         share_url = self._extract_url(url)
         resolved_url = self._resolve_redirect(share_url)
         video_id = self._extract_video_id(resolved_url)
@@ -108,11 +109,12 @@ class DouyinParser:
             safe_title = f"douyin_{video_id}"
 
         ext = ".mp4" if mode == "video" else self._audio_ext(media_url)
-        # 磁盘文件名加唯一后缀，避免并发同名冲突；返回给用户的文件名保持整洁
-        filename = f"{safe_title}_{uuid.uuid4().hex[:8]}{ext}"
+        # 磁盘文件名加唯一后缀，避免并发同名冲突；返回给用户的文件名保持整洁；
+        # token 由调用方传入时复用，用于容量统计识别“仍在写入”的文件
+        filename = f"{safe_title}_{token or uuid.uuid4().hex[:8]}{ext}"
         filepath = self.download_dir / filename
 
-        self._download_file(media_url, filepath)
+        self._download_file(media_url, filepath, progress_cb=progress_cb)
 
         return {
             "filepath": str(filepath),
@@ -216,7 +218,7 @@ class DouyinParser:
                 if items:
                     return items[0]
                 raise ValueError("API 返回空数据")
-            except Exception as e:
+            except Exception:
                 if attempt == self.max_retries - 1:
                     raise
                 time.sleep(1 * (2 ** attempt))
@@ -373,7 +375,7 @@ class DouyinParser:
             duration_sec = int(duration_ms) // 1000
         else:
             # 抖音接口的 duration 通常是毫秒；极小值兜底按秒处理
-            duration_sec = duration // 1000 if duration > 1000 else duration
+            duration_sec = duration // 1000 if duration >= 1000 else duration
 
         formats = []
         if play_urls:
@@ -434,10 +436,13 @@ class DouyinParser:
         h, m = divmod(m, 60)
         return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
-    def _download_file(self, url: str, filepath: Path, chunk_size: int = 64 * 1024):
+    def _download_file(self, url: str, filepath: Path, chunk_size: int = 64 * 1024,
+                       progress_cb=None):
         """下载文件到本地，限制单文件大小并清理失败残留的 .part"""
         max_bytes = 2 * 1024 ** 3
         temp_path = filepath.with_suffix(filepath.suffix + ".part")
+        # 百分比单调递增：重试会从头写入，避免进度条回退
+        sent_pct = -1
 
         for attempt in range(self.max_retries):
             try:
@@ -446,6 +451,8 @@ class DouyinParser:
                 ) as resp:
                     resp.raise_for_status()
 
+                    # 部分 CDN 走 chunked 不带 Content-Length，此时只推阶段不推百分比
+                    total = int(resp.headers.get("Content-Length") or 0)
                     written = 0
                     with temp_path.open("wb") as f:
                         for chunk in resp.iter_content(chunk_size=chunk_size):
@@ -454,6 +461,11 @@ class DouyinParser:
                                 if written > max_bytes:
                                     raise _DownloadAbortedError("文件超过 2GB 大小上限")
                                 f.write(chunk)
+                                if progress_cb is not None and total > 0:
+                                    pct = min(99, written * 100 // total)
+                                    if pct > sent_pct:
+                                        sent_pct = pct
+                                        progress_cb("downloading", pct)
                     if written == 0:
                         # 空响应多由防盗链/临时故障导致，重试无意义
                         raise _DownloadAbortedError("下载内容为空")

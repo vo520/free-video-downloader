@@ -32,6 +32,11 @@ export async function parseVideo(url) {
   return data
 }
 
+export async function parsePlaylist(url, limit = 10) {
+  const { data } = await api.post('/parse/playlist', { url, limit })
+  return data
+}
+
 export async function getDirectUrl(url, formatId, { signal } = {}) {
   const { data } = await api.post('/direct-url', { url, format_id: formatId }, { signal })
   return data

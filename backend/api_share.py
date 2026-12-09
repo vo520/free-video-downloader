@@ -2,9 +2,10 @@
 
 import html
 import logging
+import os
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -18,6 +19,9 @@ router = APIRouter(tags=["分享"])
 logger = logging.getLogger("share")
 
 _SHARE_ID_RE = re.compile(r"^[0-9a-f]{12}$")
+# canonical 必须用固定站点域名：Host / X-Forwarded-Proto 可被任意伪造，
+# 若据此生成 canonical，攻击者可让搜索引擎把分享页收录到自己的域名（重复内容 / SEO 劫持）
+_PUBLIC_BASE_URL = (os.getenv("PUBLIC_BASE_URL") or "https://video.ytn520.top").strip().rstrip("/")
 
 
 class ShareRequest(BaseModel):
@@ -224,7 +228,7 @@ _NOT_FOUND_PAGE = """<!DOCTYPE html>
 
 @router.get("/api/s/{share_id}", response_class=HTMLResponse)
 @router.get("/s/{share_id}", response_class=HTMLResponse, include_in_schema=False)
-async def share_page(share_id: str, request: Request):
+async def share_page(share_id: str):
     if not _SHARE_ID_RE.match(share_id or ""):
         return HTMLResponse(_NOT_FOUND_PAGE, status_code=404)
     share = await run_blocking(get_share, share_id)
@@ -243,10 +247,8 @@ async def share_page(share_id: str, request: Request):
     raw_title = (share.get("title") or "").strip()
     heading = raw_title or "AI 视频总结"
     description = _plain_text(share.get("summary")) or "AI 生成的视频内容总结"
-    # 反向代理下 uvicorn 未信任代理来源，request.url.scheme 会退回 http，优先读取代理头
-    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip() or "http"
-    host = request.headers.get("host") or request.url.netloc
-    canonical = f"{proto}://{host}/api/s/{share_id}"
+    # 固定站点域名，不受请求头影响，避免 canonical 被伪造为第三方域名
+    canonical = f"{_PUBLIC_BASE_URL}/api/s/{share_id}"
 
     # 单次扫描替换所有占位符：链式 replace 会二次扫描已注入内容，
     # 若总结正文里恰好包含 @@MINDMAP_BLOCK@@ 这类字面量会被重复替换导致内容错位

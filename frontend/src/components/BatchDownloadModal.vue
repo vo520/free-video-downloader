@@ -146,9 +146,12 @@ import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { parseVideo } from '../api/video'
 import { isLoggedIn } from '../api/auth'
 import { addHistory } from '../api/history'
+import { extractUrls } from '../utils/url.js'
 
 const props = defineProps({
   visible: Boolean,
+  // 合集解析回填的条目链接；打开弹窗时预填进输入框，复用现有解析与下载流程
+  initialUrls: { type: Array, default: () => [] },
 })
 defineEmits(['close'])
 
@@ -167,30 +170,6 @@ let downloadSeq = 0
 
 const readyItems = computed(() => items.value.filter((it) => it.data))
 const downloadedIframes = []
-
-function extractUrls(text) {
-  const matches = text.match(/https?:\/\/[^\s]+/gi) || []
-  const seen = new Set()
-  const result = []
-  for (const m of matches) {
-    let u = m.replace(/[)。，、,；;！!？?"'“”‘’（）()【】《》「」『』<>\[\]]+$/, '')
-    // 仅补全裸域名 bilibili.com，与单条解析保持一致
-    try {
-      const parsed = new URL(u)
-      if (parsed.hostname === 'bilibili.com') {
-        parsed.hostname = 'www.bilibili.com'
-        u = parsed.toString()
-      }
-    } catch (e) {
-      // 非标准 URL 保持原样交给后端判断
-    }
-    if (!u || seen.has(u)) continue
-    seen.add(u)
-    result.push(u)
-    if (result.length >= MAX_URLS) break
-  }
-  return result
-}
 
 function reset() {
   seq++ // 终止进行中的解析
@@ -213,7 +192,14 @@ watch(rawText, () => {
 watch(
   () => props.visible,
   (v) => {
-    if (v) return
+    if (v) {
+      // 合集解析回填：打开弹窗时把条目链接预填进输入框，清掉上一次的解析结果
+      if (props.initialUrls.length) {
+        rawText.value = props.initialUrls.slice(0, MAX_URLS).join('\n')
+        items.value = []
+      }
+      return
+    }
     seq++
     downloadSeq++
     parsing.value = false

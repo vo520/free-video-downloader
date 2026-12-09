@@ -11,8 +11,10 @@
     <main class="flex-1">
       <HeroSection
         @parse="handleParse"
-        @batch="batchVisible = true"
+        @batch="openBatch"
+        @playlist="handlePlaylist"
         :loading="loading"
+        :playlist-loading="playlistLoading"
         :compact="!!videoData"
         :showSlogan="!videoData || demoMode"
       />
@@ -94,7 +96,7 @@
       @replay="handleReplayHistory"
     />
 
-    <BatchDownloadModal :visible="batchVisible" @close="batchVisible = false" />
+    <BatchDownloadModal :visible="batchVisible" :initial-urls="batchInitialUrls" @close="closeBatch" />
   </div>
 </template>
 
@@ -115,7 +117,7 @@ import DownloadProgress from './components/DownloadProgress.vue'
 // 视频信息与 AI 总结仅在解析成功后挂载，拆成异步块，避免 markmap/marked 等大依赖进入首屏
 const VideoResult = defineAsyncComponent(() => import('./components/VideoResult.vue'))
 const VideoSummary = defineAsyncComponent(() => import('./components/VideoSummary.vue'))
-import { parseVideo } from './api/video.js'
+import { parseVideo, parsePlaylist } from './api/video.js'
 import { getSavedUser, fetchMe, logout as logoutApi, isLoggedIn } from './api/auth.js'
 import { createCheckoutSession, getOrders } from './api/payment.js'
 import { addHistory } from './api/history.js'
@@ -155,6 +157,8 @@ const authModalVisible = ref(false)
 const authModalMode = ref('login')
 const userCenterVisible = ref(false)
 const batchVisible = ref(false)
+const batchInitialUrls = ref([])
+const playlistLoading = ref(false)
 
 function showAuthModal(mode = 'login') {
   authModalMode.value = mode
@@ -357,6 +361,38 @@ async function handleParse(url) {
   }
 }
 
+function openBatch() {
+  batchInitialUrls.value = []
+  batchVisible.value = true
+}
+
+function closeBatch() {
+  batchVisible.value = false
+  batchInitialUrls.value = []
+}
+
+// 合集解析：拿到条目链接后预填进批量下载弹窗，复用其解析、选格式、批量下载流程
+async function handlePlaylist(url) {
+  if (playlistLoading.value) return
+  playlistLoading.value = true
+  try {
+    const res = await parsePlaylist(url, 10)
+    const items = res?.data?.items || []
+    if (!res?.success || !items.length) {
+      alert('合集解析失败：' + (res?.error || '未识别到可用视频'))
+      return
+    }
+    batchInitialUrls.value = items.map((it) => it.url).filter(Boolean)
+    batchVisible.value = true
+  } catch (err) {
+    const detail = err.response?.data?.detail
+    const msg = (typeof detail === 'string' ? detail : detail?.error) || err.message || '合集解析失败'
+    alert('合集解析失败：' + msg)
+  } finally {
+    playlistLoading.value = false
+  }
+}
+
 function handleReplayHistory(url) {
   if (!url) return
   userCenterVisible.value = false
@@ -386,6 +422,17 @@ function settleTask(t, status, message) {
   setTimeout(() => removeTask(t.id), 5000)
 }
 
+// 后端 pt 只接受 UUID 格式；非安全上下文的浏览器没有 randomUUID，
+// 用 getRandomValues 生成等价格式，避免 422 把下载请求本身打回
+function createProgressToken() {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
 function startDownloadProgress(pt, fallbackTitle) {
   const t = reactive({
     id: `${pt}-${++downloadTaskSeq}`,
@@ -413,7 +460,8 @@ function startDownloadProgress(pt, fallbackTitle) {
     let data
     try { data = JSON.parse(ev.data) } catch { return }
     if (data.stage) t.stage = data.stage
-    if (typeof data.percent === 'number') { t.percent = data.percent; t.determinate = true }
+    // 总大小未知时后端只推 stage（percent 保持 0），0 不视为可确定进度
+    if (typeof data.percent === 'number' && data.percent > 0) { t.percent = data.percent; t.determinate = true }
     if (data.message) t.message = data.message
     if (data.stage === 'done') settleTask(t, 'success')
     else if (data.stage === 'error') settleTask(t, 'failed', data.message)
@@ -435,9 +483,9 @@ function handleDownload(formatId) {
   if (isLoggedIn()) {
     addHistory('download', currentUrl.value, videoData.value?.title || '').catch(() => {})
   }
-  const pt = crypto.randomUUID()
+  const pt = createProgressToken()
   const params = new URLSearchParams({ url: currentUrl.value, format_id: formatId, pt })
-  // 先开进度流再触发下载：注册表会给未注册 pt 5s 宽限，顺序安全
+  // 先开进度流再触发下载：注册表会给未注册 pt 10s 宽限，顺序安全
   startDownloadProgress(pt, videoData.value?.title || '')
   // 交给浏览器原生下载，避免把整段视频读入前端内存
   const a = document.createElement('a')

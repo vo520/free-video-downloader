@@ -42,13 +42,13 @@
               inputmode="url"
               :placeholder="placeholder"
               class="w-full h-13 sm:h-14 pl-12 pr-4 rounded-full sm:rounded-r-none border border-border bg-white text-base text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary transition-all shadow-sm"
-              :disabled="loading"
+              :disabled="loading || playlistLoading"
               autocomplete="off"
             />
           </div>
           <button
             type="submit"
-            :disabled="loading || !url.trim()"
+            :disabled="loading || playlistLoading || !url.trim()"
             class="hidden sm:flex items-center gap-2 h-14 px-8 rounded-r-full bg-primary hover:bg-primary-dark text-white font-medium text-base transition-all disabled:opacity-50 disabled:cursor-not-allowed shadow-md hover:shadow-lg cursor-pointer"
           >
             <svg v-if="loading" class="animate-spin w-5 h-5" fill="none" viewBox="0 0 24 24">
@@ -63,7 +63,7 @@
           <!-- 移动端按钮 -->
           <button
             type="submit"
-            :disabled="loading || !url.trim()"
+            :disabled="loading || playlistLoading || !url.trim()"
             class="sm:hidden absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 flex items-center justify-center rounded-full bg-primary text-white disabled:opacity-50 cursor-pointer"
           >
             <svg v-if="loading" class="animate-spin w-4 h-4" fill="none" viewBox="0 0 24 24">
@@ -88,8 +88,8 @@
           </button>
         </div>
 
-        <!-- 批量下载入口 -->
-        <div class="mt-4">
+        <!-- 批量下载 / 合集解析入口 -->
+        <div class="mt-4 flex flex-wrap items-center justify-center gap-x-5 gap-y-2">
           <button
             type="button"
             @click="emit('batch')"
@@ -101,6 +101,22 @@
             </svg>
             批量下载（一次最多 10 个链接）
           </button>
+          <button
+            type="button"
+            @click="onPlaylist"
+            :disabled="!url.trim() || loading || playlistLoading"
+            class="inline-flex items-center gap-1.5 text-xs text-text-secondary hover:text-primary transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <svg v-if="playlistLoading" class="animate-spin w-4 h-4" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+            </svg>
+            <svg v-else class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M4 6h16M4 12h10M4 18h10m5-6l3 2.5-3 2.5V12z" />
+            </svg>
+            {{ playlistLoading ? '解析合集中…' : '解析合集/播放列表' }}
+          </button>
         </div>
       </div>
     </div>
@@ -109,13 +125,16 @@
 
 <script setup>
 import { ref } from 'vue'
+import { extractFirstUrl } from '../utils/url.js'
 
 const props = defineProps({
   loading: Boolean,
+  // 合集解析可能耗时较久，单独控制入口的加载态，避免与单条解析互相干扰
+  playlistLoading: Boolean,
   compact: Boolean,
   showSlogan: { type: Boolean, default: true },
 })
-const emit = defineEmits(['parse', 'batch'])
+const emit = defineEmits(['parse', 'batch', 'playlist'])
 
 const url = ref('')
 const placeholder = '粘贴视频链接或分享文案，例如抖音复制的整段文字'
@@ -126,30 +145,19 @@ const examples = [
   { label: 'Twitter/X', url: 'https://x.com/jack/status/20' },
 ]
 
-function normalizeUrl(raw) {
-  // 支持直接粘贴分享文案，从文本中提取第一个链接
-  const text = raw.trim()
-  const match = text.match(/https?:\/\/[^\s]+/i)
-  if (!match) return text
-
-  let u = match[0].replace(/[)。，、,；;！!？?"'“”‘’（）()【】《》「」『』<>\[\]]+$/, '')
-  // 仅补全裸域名 bilibili.com，避免把 m.bilibili.com 改成 m.www.bilibili.com
-  try {
-    const parsed = new URL(u)
-    if (parsed.hostname === 'bilibili.com') {
-      parsed.hostname = 'www.bilibili.com'
-      u = parsed.toString()
-    }
-  } catch (e) {
-    // 非标准 URL 保持原样交给后端判断
-  }
-  return u
-}
-
 function onSubmit() {
+  if (props.loading || props.playlistLoading) return
   const trimmed = url.value.trim()
   if (trimmed) {
-    emit('parse', normalizeUrl(trimmed))
+    emit('parse', extractFirstUrl(trimmed))
+  }
+}
+
+function onPlaylist() {
+  if (props.loading || props.playlistLoading) return
+  const trimmed = url.value.trim()
+  if (trimmed) {
+    emit('playlist', extractFirstUrl(trimmed))
   }
 }
 </script>

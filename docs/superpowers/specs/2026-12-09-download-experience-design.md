@@ -27,15 +27,16 @@ free-video-downloader 现有下载链路为浏览器原生下载（`a.href` 触�
   `a.href=/api/download?...&pt=<uuid>` 触发原生下载，同时
   `EventSource('/api/download/progress?pt=<uuid>')` 开旁路进度流。
   无 prepare 往返；下载链接仍是普通 GET（可分享、可 iframe 批量）。
-- 取舍说明：token 不由服务端签发，但只有在内存注册表中注册过才推事件，
-  未注册即静默结束，不泄露任何信息。
+- 取舍说明：token 不由服务端签发，但只有在内存注册表中注册过才推事件；
+  未注册先给 10s 宽限（浏览器新建下载标签页可能延迟），仍未注册则推一条
+  `error` 后结束，不泄露内部信息。
 
 ### 后端（main.py 下载相关代码）
 
 - 模块级进度注册表 `_download_progress: dict[str, dict]` + `threading.Lock`。
 - 生命周期：
   - `download_video_get` 收到 `pt` 后注册 `{stage: "preparing", percent: 0, ts}`；
-  - yt-dlp `progress_hooks` 换算 `percent = downloaded_bytes / total_bytes * 100`，置 `downloading`；
+  - yt-dlp `progress_hooks` 换算百分比并置 `downloading`；分离流（bestvideo+bestaudio）按段索引映射成整体进度且单调不回退；
   - 合流阶段置 `muxing`；`FileResponse` 返回前置 `sending`；
   - 成功置 `done`，异常置 `error` + 脱敏后的可读消息（不带内部路径）；
   - 终态保留 30s 供前端收尾后删除；非终态条目 5 分钟过期；
@@ -43,10 +44,10 @@ free-video-downloader 现有下载链路为浏览器原生下载（`a.href` 触�
 - SSE 端点 `GET /api/download/progress?pt=`：
   - 注册表无此 pt 或已到终态 → 推完最后事件即结束；
   - 15s 心跳；0.5s 轮询注册表推送；
-  - `sec-fetch-dest=eventsource` 走 `_require_same_site` 同源拦截；
+  - EventSource 实际发送 `sec-fetch-dest=empty`、`mode=cors`，端点用 `_progress_guard` 放行非导航请求并做同源校验；
   - 限流与下载共用 `_check_download_rate` 计数。
 - 事件契约：`stage`（preparing/downloading/muxing/sending/done/error）+
-  `progress`（0-100，total_bytes 未知时只推 stage 不推百分比）。
+  `percent`（0-100；total_bytes 未知时保持旧值，前端把 0 视作不确定态）。
 
 ### 前端
 
@@ -115,7 +116,7 @@ free-video-downloader 现有下载链路为浏览器原生下载（`a.href` 触�
 
 - 新端点失败回落现有语义：HTTPException 走 JSON，浏览器导航走已有的
   HTML 错误页分流（`_wants_html_error`）。
-- SSE 断开不影响实际下载（原生下载独立）；`pt` 未注册时 SSE 立即结束。
+- SSE 断开不影响实际下载（原生下载独立）；`pt` 未注册时 10s 宽限后推 `error` 结束。
 - 下载产物沿用现有临时文件清理机制（`_purge_stale_downloads` 按 mtime）。
 
 ## 验收判据（每批完成时）

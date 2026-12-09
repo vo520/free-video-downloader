@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from urllib.parse import urljoin, urlparse
 
@@ -21,6 +22,7 @@ from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from bilibili import BilibiliUnavailableError, bili_parser, is_bilibili_url
 from downloader import VideoDownloader
 from douyin import DouyinParser, is_douyin_url
 from database import init_db
@@ -67,13 +69,19 @@ def _purge_stale_downloads(max_age: float = _STALE_DOWNLOAD_SECONDS) -> None:
 
 
 async def _progress_sweeper() -> None:
-    """每分钟清扫过期进度条目，避免注册表无限增长"""
+    """每分钟清扫过期进度条目、过期缓存与残留文件，避免注册表/磁盘无限增长"""
     while True:
         await asyncio.sleep(60)
         try:
             _progress_sweep()
+            # 缓存文件也要定时回收：没有新请求时，过期文件不会因 lookup/准入被清理
+            if _download_artifacts:
+                await run_blocking(_evict_artifacts)
+            # 同链接并发重复下载会留下未被登记的旧文件，异常中断也可能残留 .part；
+            # 之前只有“容量告急”才清理，磁盘没满时这些文件会一直留着
+            await run_blocking(_purge_stale_downloads)
         except Exception:
-            logger.exception("[Download] 进度注册表清扫失败")
+            logger.exception("[Download] 进度注册表/缓存清扫失败")
 
 
 @asynccontextmanager
@@ -83,9 +91,17 @@ async def lifespan(app: FastAPI):
     _clear_download_dir()
     with _progress_lock:
         _download_progress.clear()
+    # 文件已被清空，缓存表不能残留失效路径
+    with _artifact_lock:
+        _download_artifacts.clear()
     sweeper = asyncio.create_task(_progress_sweeper())
     yield
+    # 取消后必须等待任务真正结束，否则退出时可能留下 "Task was destroyed but it is pending"
     sweeper.cancel()
+    try:
+        await sweeper
+    except asyncio.CancelledError:
+        pass
     _clear_download_dir()
     # 回收专用线程池，避免残留线程拖住退出
     shutdown_executors()
@@ -121,6 +137,12 @@ class ParseRequest(BaseModel):
     url: str = Field(..., max_length=2048)
 
 
+class ParsePlaylistRequest(BaseModel):
+    url: str = Field(..., max_length=2048)
+    # 合集条目上限：一次解析过多条目会拖慢 yt-dlp 且很快耗尽解析限流
+    limit: int = Field(default=10, ge=1, le=20)
+
+
 class DownloadRequest(BaseModel):
     url: str = Field(..., max_length=2048)
     format_id: str = Field(default="bestvideo+bestaudio/best", max_length=64)
@@ -133,10 +155,18 @@ _PARSE_MAX_PER_WINDOW = 60
 _PARSE_WINDOW_SECONDS = 10 * 60
 _THUMBNAIL_MAX_PER_WINDOW = 120
 _THUMBNAIL_WINDOW_SECONDS = 10 * 60
+# 进度流与下载一一对应，单独限流：一次下载不应消耗两份额度，重连也不挤占下载配额
+_PROGRESS_MAX_PER_WINDOW = 90
+_PROGRESS_WINDOW_SECONDS = 10 * 60
+# 合集解析需要逐条返回元数据，成本高于单条解析，单独收紧额度
+_PLAYLIST_MAX_PER_WINDOW = 10
+_PLAYLIST_WINDOW_SECONDS = 10 * 60
 
 _download_hits: dict[str, list[float]] = {}
 _parse_hits: dict[str, list[float]] = {}
 _thumbnail_hits: dict[str, list[float]] = {}
+_progress_hits: dict[str, list[float]] = {}
+_playlist_hits: dict[str, list[float]] = {}
 _rate_lock = threading.Lock()
 
 
@@ -198,6 +228,22 @@ def _check_thumbnail_rate(request: Request):
     )
 
 
+def _check_progress_rate(request: Request):
+    _check_rate(
+        _progress_hits, _rate_lock, request,
+        _PROGRESS_MAX_PER_WINDOW, _PROGRESS_WINDOW_SECONDS,
+        "进度请求过于频繁，请稍后再试",
+    )
+
+
+def _check_playlist_rate(request: Request):
+    _check_rate(
+        _playlist_hits, _rate_lock, request,
+        _PLAYLIST_MAX_PER_WINDOW, _PLAYLIST_WINDOW_SECONDS,
+        "合集解析过于频繁，请稍后再试",
+    )
+
+
 # 限制同时解析数，避免并发请求把 yt-dlp 线程与带宽占满
 _PARSE_SEMAPHORE = asyncio.Semaphore(6)
 
@@ -218,6 +264,8 @@ async def parse_video(req: ParseRequest, request: Request):
         async with _PARSE_SEMAPHORE:
             if is_douyin_url(url):
                 result = await run_media(douyin_parser.parse, url)
+            elif is_bilibili_url(url):
+                result = await run_media(bili_parser.parse, url)
             else:
                 result = await run_media(downloader.parse_video, url)
         # 剔除内部字段（如抖音的 _direct_url），避免绕过直链接口的校验与限流
@@ -225,12 +273,62 @@ async def parse_video(req: ParseRequest, request: Request):
             for key in [k for k in fmt if k.startswith("_")]:
                 fmt.pop(key, None)
         return {"success": True, "data": result}
+    except BilibiliUnavailableError as e:
+        # 区域限制不是链接失效，返回具体原因，避免用户反复重试
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": str(e)
+        })
     except Exception as e:
         logger.warning("[Parse] %s 解析失败: %s", url, e)
         raise HTTPException(status_code=400, detail={
             "success": False,
             "error": "解析失败，请检查链接是否有效或稍后再试"
         })
+
+
+@app.post("/api/parse/playlist")
+async def parse_playlist(req: ParsePlaylistRequest, request: Request):
+    """解析播放列表/合集，返回条目列表供批量下载（一期仅支持 yt-dlp 通用平台）"""
+    _check_playlist_rate(request)
+    url = extract_first_url(req.url)
+    if not url:
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": "请提供有效的播放列表链接",
+        })
+    await require_public_url(url)
+    if is_douyin_url(url):
+        # 抖音专用解析器暂无合集接口，明确提示避免用户反复重试
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": "抖音暂不支持合集解析，请用批量下载逐个粘贴链接",
+        })
+    try:
+        async with _PARSE_SEMAPHORE:
+            if is_bilibili_url(url):
+                # B 站合集复用 view 接口的多P/ugc_season 结构，不逐条请求 playurl
+                result = await run_media(bili_parser.parse_playlist, url, req.limit)
+            else:
+                result = await run_media(downloader.parse_playlist, url, req.limit)
+    except Exception as e:
+        logger.warning("[Playlist] %s 解析失败: %s", url, e)
+        # B 站 resolve_view 抛出的是面向用户的中文提示（链接类型不支持/视频失效/分P越界），
+        # 直接透出，避免用户只看到笼统的“合集解析失败”而反复重试；其它平台保持通用提示
+        if isinstance(e, ValueError) and is_bilibili_url(url) and str(e):
+            message = str(e)
+        else:
+            message = "合集解析失败，请确认是播放列表链接或稍后再试"
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": message,
+        })
+    if not result.get("items"):
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": "该链接未识别到可用视频，请确认是播放列表链接",
+        })
+    return {"success": True, "data": result}
 
 
 # 限制同时下载数，避免多个大文件并发落盘耗尽磁盘/内存
@@ -243,10 +341,22 @@ _DOWNLOAD_RESERVE_BYTES = 2 * 1024 * 1024 * 1024
 # 容量被在途下载临时占满时的最长排队等待，避免批量下载直接失败
 _DOWNLOAD_WAIT_SECONDS = 120
 _inflight_download_bytes = 0
+# 在途下载的文件名 token：用于从目录占用中剔除“正被写入”的字节，避免与预留重复计入
+_active_download_tokens: set[str] = set()
 _inflight_lock = threading.Lock()
+
+# ---- 完成文件短时缓存：同链接重试/断点续传直接复用，避免从头重下 ----
+# 文件保留 TTL 由下载完成时刻起算；命中时只刷新 LRU 时间，避免被反复重试无限续命
+_ARTIFACT_TTL_SECONDS = 10 * 60
+# 缓存总量上限取目录上限的一半，保证缓存占满时仍能容纳一次 2GB 预留
+_ARTIFACT_MAX_BYTES = 2 * 1024 * 1024 * 1024
+_artifact_lock = threading.Lock()
+# key=f"{规范化url}|{format_id}" -> {path, filename, size, created, last_used}
+_download_artifacts: dict[str, dict] = {}
 
 
 # ---- 下载进度注册表：原生下载与旁路 SSE 进度流通过前端生成的 pt 关联 ----
+# 进程内状态：uvicorn 必须 --workers 1，否则 SSE 与下载可能落在不同进程
 _progress_lock = threading.Lock()
 _download_progress: dict[str, dict] = {}
 _PROGRESS_MAX_ENTRIES = 500
@@ -345,46 +455,86 @@ def _require_same_site(request: Request, *, allow_non_navigation: bool = False) 
             raise HTTPException(status_code=403, detail="禁止跨站调用下载接口")
 
 
-def _download_dir_size() -> int:
-    """统计下载临时目录当前占用字节数（失败时按 0 处理）"""
+def _scan_download_dir() -> tuple[int, list[tuple[tuple[str, ...], int]]]:
+    """一次扫描返回（目录总占用, [(命中 token, 文件字节数)]）
+
+    总占用与在途文件必须来自同一次扫描：分两次扫描时，期间的完成/写入会让
+    “已占用”与“在途字节”对不上，扣减后反而低估占用，导致超卖。
+    """
+    with _inflight_lock:
+        tokens = tuple(_active_download_tokens)
     total = 0
+    inflight_files: list[tuple[tuple[str, ...], int]] = []
     try:
         for name in os.listdir(downloader.DOWNLOAD_DIR):
             try:
-                total += os.path.getsize(os.path.join(downloader.DOWNLOAD_DIR, name))
+                size = os.path.getsize(os.path.join(downloader.DOWNLOAD_DIR, name))
             except OSError:
                 continue
+            total += size
+            if tokens:
+                matched = tuple(t for t in tokens if t in name)
+                if matched:
+                    inflight_files.append((matched, size))
     except OSError:
-        return 0
-    return total
+        return 0, []
+    return total, inflight_files
 
 
-async def _prepare_download(url: str, format_id: str, progress_cb=None) -> tuple[str, str]:
-    """下载到服务端临时目录，返回 (文件路径, 下载文件名)"""
+async def _try_admit_download(token: str) -> bool:
+    """判断能否放下一次下载；可以时登记 token 并计入整份预留"""
+    global _inflight_download_bytes
+    used, inflight_files = await run_blocking(_scan_download_dir)
+    # 判断与增量必须同一把锁内完成，否则并发请求会在间隙同时通过判断导致超卖
+    with _inflight_lock:
+        # 在途文件已落盘的字节由其整份预留覆盖，必须从“已占用”里剔除，
+        # 否则同一批字节会被 used 与预留重复计入，导致容量被无谓占满；
+        # 只剔除扫描后仍活跃的 token：期间已完成的任务已转为普通占用，不能再减，
+        # 且扣减额不超过预留总额，最坏情况仍按“每任务 2GB”估算，不放大超卖
+        inflight_on_disk = sum(
+            size for matched, size in inflight_files
+            if any(t in _active_download_tokens for t in matched)
+        )
+        covered = min(inflight_on_disk, _inflight_download_bytes)
+        completed = max(0, used - covered)
+        if completed + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES > _MAX_DOWNLOAD_DIR_BYTES:
+            return False
+        _active_download_tokens.add(token)
+        _inflight_download_bytes += _DOWNLOAD_RESERVE_BYTES
+        return True
+
+
+async def _prepare_download(url: str, format_id: str, progress_cb=None) -> tuple[str, str, bool]:
+    """下载到服务端临时目录，返回 (文件路径, 下载文件名, 是否保留在缓存中)"""
     global _inflight_download_bytes
     url = extract_first_url(url)
+    # 命中缓存直接返回：既不重新解析下载，也不占用容量预留；
+    # 登记只发生在下载成功（已通过公网校验）之后，命中不发新请求，无新增 SSRF 面
+    cached = _artifact_lookup(url, format_id)
+    if cached is not None:
+        return cached["path"], cached["filename"], True
     await require_public_url(url)
     async with _DOWNLOAD_SEMAPHORE:
-        # 容量检查放进信号量内，并把在途下载与本次预留一起算上，避免超卖。
+        # 容量检查放进信号量内：已完成占用 + 在途预留，避免超卖。
         # 批量下载会并发打到该接口：容量被在途任务临时占满时排队等待，
         # 只有确实没有在途任务且残留清理后仍超限，才判定为磁盘满
+        token = uuid.uuid4().hex[:8]
         deadline = time.monotonic() + _DOWNLOAD_WAIT_SECONDS
         while True:
-            used = await run_blocking(_download_dir_size)
-            # 判断与增量必须同一把锁内完成，否则并发请求会在间隙同时通过判断导致超卖
+            if await _try_admit_download(token):
+                break
             with _inflight_lock:
-                if used + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES <= _MAX_DOWNLOAD_DIR_BYTES:
-                    _inflight_download_bytes += _DOWNLOAD_RESERVE_BYTES
-                    break
                 inflight = _inflight_download_bytes
             if inflight == 0:
-                # 触及上限时先清理长时间未更新的残留文件，再复检一次
+                # 先按“实际超额”精确淘汰缓存：直接传预留 2GB 会让预算变成 0，
+                # 轻微超额也会清空全部可复用缓存；再清理长时间未更新的残留文件，然后复检
+                used, _ = await run_blocking(_scan_download_dir)
+                overshoot = used + _DOWNLOAD_RESERVE_BYTES - _MAX_DOWNLOAD_DIR_BYTES
+                await run_blocking(_evict_artifacts, max(0, overshoot))
                 await run_blocking(_purge_stale_downloads)
-                used = await run_blocking(_download_dir_size)
+                if await _try_admit_download(token):
+                    break
                 with _inflight_lock:
-                    if used + _inflight_download_bytes + _DOWNLOAD_RESERVE_BYTES <= _MAX_DOWNLOAD_DIR_BYTES:
-                        _inflight_download_bytes += _DOWNLOAD_RESERVE_BYTES
-                        break
                     inflight = _inflight_download_bytes
                 if inflight == 0:
                     # 清理后仍超限且没有在途任务，确认是磁盘真的满了
@@ -394,21 +544,32 @@ async def _prepare_download(url: str, format_id: str, progress_cb=None) -> tuple
             await asyncio.sleep(1.0)
         try:
             if is_douyin_url(url):
-                # 抖音解析器没有 yt-dlp hooks，手动推进到 downloading 阶段
+                # 抖音没有 yt-dlp hooks：先推进到 downloading，再按 Content-Length 上报百分比
                 if progress_cb is not None:
                     progress_cb("downloading", None)
                 mode = "audio" if format_id == "douyin_audio" else "video"
-                result = await run_media(douyin_parser.download, url, mode)
+                result = await run_media(douyin_parser.download, url, mode, token, progress_cb)
+            elif is_bilibili_url(url):
+                # B 站解析器自带进度回调（yt-dlp hooks 不适用），按位置透传
+                result = await run_media(bili_parser.download, url, format_id, progress_cb, token)
             else:
-                # run_media 只支持位置参数，progress_cb 按位置传入
-                result = await run_media(downloader.download_video, url, format_id, progress_cb)
+                if format_id == "audio_mp3":
+                    # 通用平台音频：yt-dlp 取最佳音频流并转码为 MP3
+                    result = await run_media(downloader.download_audio_file, url, progress_cb, token)
+                else:
+                    # run_media 只支持位置参数，progress_cb 按位置传入
+                    result = await run_media(downloader.download_video, url, format_id, progress_cb, token)
         finally:
+            # 任务结束（成功/失败）都释放预留；遗留文件之后按“已占用”计入，不会漏算
             with _inflight_lock:
+                _active_download_tokens.discard(token)
                 _inflight_download_bytes = max(0, _inflight_download_bytes - _DOWNLOAD_RESERVE_BYTES)
     filepath = result["filepath"]
     if not os.path.exists(filepath):
         raise HTTPException(status_code=500, detail="下载的文件不存在")
-    return filepath, result["filename"]
+    # 登记成功则文件留在缓存供重试/续传命中；超大或空文件仍按一次性文件由响应结束后删除
+    retained = _artifact_register(url, format_id, filepath, result["filename"])
+    return filepath, result["filename"], retained
 
 
 @app.post("/api/download")
@@ -416,15 +577,23 @@ async def download_video(req: DownloadRequest, request: Request):
     """服务端下载视频后提供文件下载（抖音走专用模块）"""
     _check_download_rate(request)
     try:
-        filepath, filename = await _prepare_download(req.url, req.format_id)
+        filepath, filename, retained = await _prepare_download(req.url, req.format_id)
+        # 已登记缓存的文件不能删：后续重试/断点续传还要复用；
+        # 未登记（超大/空文件）则在响应发送完后立即清理
+        background = None if retained else BackgroundTask(_remove_temp_file, filepath)
         return FileResponse(
             path=filepath,
             filename=filename,
             media_type="application/octet-stream",
-            background=BackgroundTask(_remove_temp_file, filepath),
+            background=background,
         )
     except HTTPException:
         raise
+    except BilibiliUnavailableError as e:
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": str(e)
+        })
     except Exception as e:
         logger.warning("[Download] 下载失败: %s", e)
         raise HTTPException(status_code=400, detail={
@@ -452,16 +621,18 @@ async def download_video_get(
     try:
         _require_same_site(request)
         _check_download_rate(request)
-        filepath, filename = await _prepare_download(url, format_id, progress_cb=_make_progress_cb(pt))
+        filepath, filename, retained = await _prepare_download(url, format_id, progress_cb=_make_progress_cb(pt))
         if pt:
             # 文件就绪、响应开始传输：sending 随后立即 done（传输由浏览器接管）
             _progress_update(pt, "sending", 100)
             _progress_update(pt, "done", 100, filename=filename)
+        # 缓存命中的文件必须保留；未登记的一次性文件在响应结束后删除
+        background = None if retained else BackgroundTask(_remove_temp_file, filepath)
         return FileResponse(
             path=filepath,
             filename=filename,
             media_type="application/octet-stream",
-            background=BackgroundTask(_remove_temp_file, filepath),
+            background=background,
         )
     except HTTPException as e:
         if pt:
@@ -470,6 +641,15 @@ async def download_video_get(
         if _wants_html_error(request):
             return _download_error_page(e.status_code, _http_error_message(e))
         raise
+    except BilibiliUnavailableError as e:
+        if pt:
+            _progress_update(pt, "error", message=str(e))
+        if _wants_html_error(request):
+            return _download_error_page(400, str(e))
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": str(e)
+        })
     except Exception as e:
         logger.warning("[Download] 下载失败: %s", e)
         if pt:
@@ -486,7 +666,7 @@ async def _progress_guard(request: Request) -> None:
     """进度端点前置校验：放在 Depends 里执行，HTTPException 才能正常转成状态码
     （在 generator 体内抛出会被 SSE TaskGroup 包成 ExceptionGroup）"""
     _require_same_site(request, allow_non_navigation=True)
-    _check_download_rate(request)
+    _check_progress_rate(request)
 
 
 @app.get("/api/download/progress", response_class=EventSourceResponse)
@@ -505,9 +685,10 @@ async def download_progress(
 
 
 async def _progress_stream(pt: str):
-    # 下载请求与本流几乎同时发出，给 5s 宽限等待注册；超时视为无效 token
+    # 下载请求与本流几乎同时发出，但浏览器新建下载标签页可能延迟数秒，
+    # 给 10s 宽限等待注册；超时视为无效 token
     entry = None
-    for _ in range(25):
+    for _ in range(50):
         entry = _progress_snapshot(pt)
         if entry:
             break
@@ -552,9 +733,16 @@ async def get_direct_url(req: DownloadRequest, request: Request):
         async with _PARSE_SEMAPHORE:
             if is_douyin_url(url):
                 result = await run_media(douyin_parser.get_direct_url, url, req.format_id)
+            elif is_bilibili_url(url):
+                result = await run_media(bili_parser.get_direct_url, url, req.format_id)
             else:
                 result = await run_media(downloader.get_direct_url, url, req.format_id)
         return {"success": True, "data": result}
+    except BilibiliUnavailableError as e:
+        raise HTTPException(status_code=400, detail={
+            "success": False,
+            "error": str(e)
+        })
     except Exception as e:
         logger.warning("[DirectURL] %s 获取失败: %s", url, e)
         raise HTTPException(status_code=400, detail={
@@ -578,6 +766,76 @@ def _remove_temp_file(path: str):
         os.remove(path)
     except OSError:
         pass
+
+
+def _artifact_key(url: str, format_id: str) -> str:
+    return f"{url}|{format_id}"
+
+
+def _artifact_lookup(url: str, format_id: str) -> dict | None:
+    """命中未过期的完成文件时刷新 LRU 时间；过期或文件已消失则移除条目"""
+    key = _artifact_key(url, format_id)
+    now = time.time()
+    with _artifact_lock:
+        entry = _download_artifacts.get(key)
+        if entry is None:
+            return None
+        if now - entry["created"] > _ARTIFACT_TTL_SECONDS or not os.path.exists(entry["path"]):
+            _download_artifacts.pop(key, None)
+            _remove_temp_file(entry["path"])
+            return None
+        entry["last_used"] = now
+        return dict(entry)
+
+
+def _evict_artifacts_locked(now: float, extra_bytes: int = 0) -> None:
+    """清过期条目，再按 LRU 淘汰直到仍能容纳 extra_bytes（调用方需持有 _artifact_lock）
+
+    淘汰时文件可能正被 FileResponse 传输：POSIX 下 unlink 不影响已打开的 fd，
+    未打开就被删的极端并发只会让该次下载失败，用户重试即可命中新缓存。
+    """
+    for key, entry in list(_download_artifacts.items()):
+        if now - entry["created"] > _ARTIFACT_TTL_SECONDS:
+            _download_artifacts.pop(key, None)
+            _remove_temp_file(entry["path"])
+    total = sum(entry["size"] for entry in _download_artifacts.values())
+    budget = max(0, _ARTIFACT_MAX_BYTES - extra_bytes)
+    while total > budget and _download_artifacts:
+        oldest = min(_download_artifacts, key=lambda k: _download_artifacts[k]["last_used"])
+        entry = _download_artifacts.pop(oldest)
+        total -= entry["size"]
+        _remove_temp_file(entry["path"])
+
+
+def _evict_artifacts(extra_bytes: int = 0) -> None:
+    """清理过期/超限的缓存文件；准入失败时传入预留大小，尽量腾出空间"""
+    with _artifact_lock:
+        _evict_artifacts_locked(time.time(), extra_bytes)
+
+
+def _artifact_register(url: str, format_id: str, filepath: str, filename: str) -> bool:
+    """登记完成文件供同链接重试/断点续传复用；超大/空文件不缓存，返回 False"""
+    try:
+        size = os.path.getsize(filepath)
+    except OSError:
+        return False
+    if size <= 0 or size > _ARTIFACT_MAX_BYTES:
+        return False
+    key = _artifact_key(url, format_id)
+    now = time.time()
+    with _artifact_lock:
+        # 同链接并发重复下载时旧文件不立即删除：另一请求可能还没打开它，
+        # 交给 2 小时残留清理兜底，避免把正在响应的文件删掉导致下载中断
+        _download_artifacts[key] = {
+            "path": filepath,
+            "filename": filename,
+            "size": size,
+            "created": now,
+            "last_used": now,
+        }
+        _evict_artifacts_locked(now)
+        # 新条目 last_used 最新，正常不会被立即淘汰；仍超限说明单个文件超预算
+        return key in _download_artifacts
 
 
 def _wants_html_error(request: Request) -> bool:

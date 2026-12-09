@@ -58,6 +58,14 @@ def _check_checkout_rate(user_id: int) -> None:
             raise HTTPException(status_code=429, detail="操作过于频繁，请稍后再试")
         hits.append(now)
         _checkout_attempts[user_id] = hits
+        # 键为 user_id，长期运行会随用户数缓慢增长：超阈值时清掉窗口外的历史
+        if len(_checkout_attempts) > 2000:
+            stale = [
+                key for key, values in _checkout_attempts.items()
+                if not values or now - values[-1] >= _CHECKOUT_WINDOW
+            ]
+            for key in stale:
+                _checkout_attempts.pop(key, None)
 
 
 @router.get("/plans")

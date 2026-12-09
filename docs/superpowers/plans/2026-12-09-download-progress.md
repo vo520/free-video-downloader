@@ -606,7 +606,7 @@ async def lifespan(app: FastAPI):
 - [ ] **Step 5: 运行确认通过**
 
 Run: `cd /tmp && PYTHONPATH=/Users/mq/Documents/git/free-video-downloader/backend /tmp/fvd-venv/bin/python /tmp/fvd_progress_smoke.py`
-Expected: `[1]` `[2]` `[3]` 全 OK，`ALL PASS`（[3] 最后一项约耗时 5s）
+Expected: `[1]` `[2]` `[3]` 全 OK，`ALL PASS`（[3] 最后一项约耗时 10s）
 
 - [ ] **Step 6: 编译检查 + 提交**
 

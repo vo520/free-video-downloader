@@ -7,8 +7,10 @@ from datetime import datetime, timedelta, timezone
 
 import bcrypt
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from executors import run_blocking
 
 logger = logging.getLogger("auth")
 
@@ -121,7 +123,8 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         raise HTTPException(status_code=401, detail="请先登录")
     payload = decode_token(credentials.credentials)
     from database import get_user_by_id
-    user = get_user_by_id(payload["sub"])
+    # 数据库读取放到阻塞线程池，避免 SQLite 锁等待阻塞事件循环里的 SSE 流
+    user = await run_blocking(get_user_by_id, payload["sub"])
     if not user:
         raise HTTPException(status_code=401, detail="用户不存在")
     return user
@@ -133,7 +136,7 @@ async def get_optional_user(credentials: HTTPAuthorizationCredentials = Depends(
         return None
     payload = decode_token(credentials.credentials)
     from database import get_user_by_id
-    user = get_user_by_id(payload["sub"])
+    user = await run_blocking(get_user_by_id, payload["sub"])
     if not user:
         raise HTTPException(status_code=401, detail="用户不存在")
     return user

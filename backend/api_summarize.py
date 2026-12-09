@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from asr import is_configured as asr_configured, transcribe_audio
 from auth import get_optional_user
+from bilibili import bili_parser, is_bilibili_url
 from database import (
     add_history,
     is_vip_active,
@@ -154,6 +155,21 @@ def _cache_set_subtitle(url: str, subtitle: dict) -> None:
     _cache_store((url, ""), _trim_subtitle_for_cache(subtitle), "", "")
 
 
+# 断开连接后仍需跑完的后台任务（如思维导图），集中保留强引用避免被提前回收
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _cache_backfill_mindmap(url: str, language: str, summary: str, mindmap: str) -> None:
+    """思维导图在断连后才完成时回填缓存：仅当总结内容仍匹配，避免覆盖更新的结果"""
+    if not mindmap:
+        return
+    with _cache_lock:
+        item = _summary_cache.get((url, language))
+        if not item or item.get("summary") != summary:
+            return
+        item["mindmap"] = mindmap
+
+
 # ---- 问答答案缓存：同一视频 + 相同首次提问直接回放，避免重复调用模型 ----
 _ANSWER_CACHE_TTL_SECONDS = 6 * 60 * 60
 _ANSWER_CACHE_MAX_ENTRIES = 500
@@ -233,6 +249,14 @@ _ai_rate_lock = threading.Lock()
 
 # 全局限制同时进行的模型流式生成数，避免大量并发把上游配额与线程数打满
 _LLM_STREAM_SEMAPHORE = asyncio.Semaphore(8)
+
+# 非流式批量调用（分段提炼/思维导图）独立限流：每个分段提炼内部再并发 3 路，
+# 这里限 3 个操作，使非流式上游并发与流式量级相当，避免触发上游限频
+_LLM_BULK_SEMAPHORE = asyncio.Semaphore(3)
+
+# 音频转写单次最长可达数分钟，且同时占用 net（转写）与 media（下载音频）线程：
+# 限制同时转写数，避免无字幕视频扎堆时把线程池占满、拖慢其它视频的字幕抓取与模型调用
+_ASR_SEMAPHORE = asyncio.Semaphore(3)
 
 
 def _check_ai_rate(user_id: int) -> bool:
@@ -372,8 +396,12 @@ async def _record_history(user_id: int, kind: str, url: str, title: str = "") ->
 
 async def _transcribe_as_subtitle(url: str) -> dict:
     """下载音频并转写为统一字幕结构，临时音频无论成败都会删除"""
-    downloader = _get_downloader()
-    audio_path = await run_media(downloader.download_audio, url)
+    if is_bilibili_url(url):
+        # B 站走专用解析器（open API），yt-dlp 下载音频会被 412 风控拦截
+        audio_path = await run_media(bili_parser.download_audio, url)
+    else:
+        downloader = _get_downloader()
+        audio_path = await run_media(downloader.download_audio, url)
     try:
         return await run_net(transcribe_audio, audio_path)
     finally:
@@ -500,6 +528,7 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
 
     quota_reserved = True
     summary_started = False
+    summary_completed = False
     mindmap_task = None
     try:
         extractor = _get_extractor()
@@ -543,7 +572,8 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
                 event="status",
             )
             try:
-                subtitle_data = await _transcribe_as_subtitle(url)
+                async with _ASR_SEMAPHORE:
+                    subtitle_data = await _transcribe_as_subtitle(url)
             except Exception:
                 logger.exception("[ASR] 转写失败")
                 yield ServerSentEvent(
@@ -555,9 +585,11 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
                 )
                 raise _StreamFinished
 
+            # 转写成本远高于普通抓取：即使客户端已断开也回填字幕缓存，
+            # 供后续同一视频的问答/翻译复用，避免已付费的转写结果被丢弃
+            _cache_set_subtitle(url, subtitle_data)
             if await request.is_disconnected():
                 return
-            _cache_set_subtitle(url, subtitle_data)
 
         yield ServerSentEvent(
             raw_data=json.dumps(subtitle_data, ensure_ascii=False),
@@ -593,7 +625,8 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
             )
             condensed = ""
             try:
-                condensed = await run_net(summarizer.summarize_long, full_text, req.language)
+                async with _LLM_BULK_SEMAPHORE:
+                    condensed = await run_net(summarizer.summarize_long, full_text, req.language)
             except Exception:
                 # 分段提炼失败时回退到原有截断逻辑，不阻断总结
                 logger.exception("[Summarize] 分段提炼失败，回退到截断总结")
@@ -603,9 +636,11 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
                 summary_source = condensed
 
         # 思维导图与总结互不依赖：提前并发启动，省掉串行等待的 1~2 秒
-        mindmap_task = asyncio.create_task(
-            run_net(summarizer.generate_mindmap, summary_source, req.language)
-        )
+        async def _generate_mindmap():
+            async with _LLM_BULK_SEMAPHORE:
+                return await run_net(summarizer.generate_mindmap, summary_source, req.language)
+
+        mindmap_task = asyncio.create_task(_generate_mindmap())
 
         summary_parts = []
         async for token in _iter_in_thread(summarizer.summarize_stream, summary_source, req.language):
@@ -622,11 +657,25 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
             )
             raise _StreamFinished
 
+        # 总结已完整产出：此后即使客户端断开，导图也不用丢弃，
+        # 可转后台跑完并回填缓存，避免已发生的上游调用成本白白浪费
+        summary_completed = True
+
+        def _backfill_mindmap(markdown: str) -> None:
+            """确保总结已入库，并把导图回填到对应缓存条目"""
+            full_summary = "".join(summary_parts)
+            if not full_summary:
+                return
+            if _cache_get(url, req.language) is None:
+                _cache_set(url, req.language, subtitle_data, full_summary, "")
+            _cache_backfill_mindmap(url, req.language, full_summary, markdown)
+
         mindmap_md = ""
-        # 客户端已断开时不再等待思维导图结果，避免白耗连接
+        # 还在连接时同步等导图，随本次响应一起下发；
+        # shield 让外层被取消（断开）时不连带取消后台导图任务
         if not await request.is_disconnected():
             try:
-                mindmap_md = await mindmap_task
+                mindmap_md = await asyncio.shield(mindmap_task)
             except Exception:
                 # 思维导图失败不影响已生成的总结
                 mindmap_md = ""
@@ -652,9 +701,34 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
             event="error",
         )
     finally:
-        # 总结失败/客户端断开时，并发中的思维导图不再等待
-        if mindmap_task is not None and not mindmap_task.done():
-            mindmap_task.cancel()
+        if mindmap_task is not None:
+            if mindmap_task.done():
+                # 已完成的任务顺带取回异常，避免「Task exception was never retrieved」告警
+                if not mindmap_task.cancelled():
+                    exc = mindmap_task.exception()
+                    # 断开时导图可能刚好已完成：结果直接回填缓存，别白白丢弃
+                    if summary_completed and exc is None:
+                        _backfill_mindmap(mindmap_task.result())
+            elif summary_completed:
+                # 总结已产出、客户端只是断开不再需要本次连接：
+                # 先把总结入库（取消发生在等待导图时，正常写缓存还没执行到），
+                # 再保留强引用让导图在后台跑完，完成后回填供下次直接命中
+                _backfill_mindmap("")
+                _background_tasks.add(mindmap_task)
+                mindmap_task.add_done_callback(_background_tasks.discard)
+
+                def _on_mindmap_done(task):
+                    try:
+                        markdown = task.result()
+                    except (asyncio.CancelledError, Exception):
+                        # 生成失败或服务退出时任务被取消：没有导图可回填
+                        return
+                    _backfill_mindmap(markdown)
+
+                mindmap_task.add_done_callback(_on_mindmap_done)
+            else:
+                # 总结未产出：导图没有使用价值，直接取消
+                mindmap_task.cancel()
         # 客户端断开（GeneratorExit / CancelledError）同样会走到这里；
         # 未产出任何总结内容时归还已预占的额度与限频占用
         if not summary_started:
@@ -757,6 +831,9 @@ async def chat_with_video(
             extractor = _get_extractor()
             subtitle_data = await run_media(extractor.extract, url)
             if await request.is_disconnected():
+                # 与总结一致：已抓到的字幕回填缓存，后续同一视频的问答/翻译无需重复抓取
+                if subtitle_data.get("has_subtitle"):
+                    _cache_set_subtitle(url, subtitle_data)
                 return
             if not subtitle_data["has_subtitle"]:
                 yield ServerSentEvent(
@@ -881,7 +958,8 @@ async def translate_subtitle(req: TranslateRequest, user: dict | None = Depends(
                     detail={"message": "无字幕视频可使用 VIP 的 AI 音频转写功能", "need_vip": True},
                 )
             try:
-                subtitle_data = await _transcribe_as_subtitle(url)
+                async with _ASR_SEMAPHORE:
+                    subtitle_data = await _transcribe_as_subtitle(url)
             except Exception:
                 logger.exception("[ASR] 翻译前转写失败")
                 raise HTTPException(status_code=500, detail="音频转写失败，请稍后重试")

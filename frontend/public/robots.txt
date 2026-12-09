@@ -24,4 +24,4 @@ Allow: /
 User-agent: Applebot-Extended
 Allow: /
 
-Sitemap: https://saveany.codefather.cn/sitemap.xml
+Sitemap: https://video.ytn520.top/sitemap.xml

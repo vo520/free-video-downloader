@@ -122,6 +122,61 @@ class VideoDownloader:
             "automatic_captions": list(info.get("automatic_captions", {}).keys())[:5],
         }
 
+    def parse_playlist(self, url: str, limit: int = 20) -> dict:
+        """轻量解析播放列表/合集，只取条目元数据，不逐条深度解析"""
+        ydl_opts = {
+            **_COMMON_YDL_OPTS,
+            # 合集解析必须关闭 noplaylist，否则只会返回第一个视频
+            "noplaylist": False,
+            "extract_flat": "in_playlist",
+            "playlistend": limit,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+
+        if not info:
+            raise ValueError("无法解析该链接")
+
+        entries = info.get("entries") or []
+        items = []
+        seen_urls = set()
+        for entry in entries:
+            if not entry:
+                continue
+            item_url = entry.get("url") or entry.get("webpage_url") or ""
+            # 只接受 http(s) 链接；下载与单条解析时仍会做公网地址校验
+            if not item_url.startswith(("http://", "https://")):
+                continue
+            # 合集内偶有重复条目，去重避免前端预填重复行
+            if item_url in seen_urls:
+                continue
+            seen_urls.add(item_url)
+            items.append({
+                "url": item_url,
+                "id": entry.get("id", ""),
+                "title": entry.get("title") or "未知标题",
+                "thumbnail": entry.get("thumbnail") or "",
+                "duration": entry.get("duration"),
+                "duration_string": self._format_duration(entry.get("duration")),
+                "uploader": entry.get("uploader") or entry.get("channel") or "",
+            })
+
+        # playlist_count 由外部提取器提供，可能缺失或为字符串，统一转 int 兜底
+        try:
+            total = int(info.get("playlist_count") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        if total <= 0:
+            total = len(items)
+        return {
+            "id": info.get("id", ""),
+            "title": info.get("title") or "播放列表",
+            "platform": info.get("extractor", info.get("extractor_key", "Unknown")),
+            "total": total,
+            "truncated": total > len(items),
+            "items": items,
+        }
+
     def _extract_formats(self, info: dict) -> list:
         """从 yt-dlp info 中提取并整理可用格式"""
         raw_formats = info.get("formats", [])
@@ -196,20 +251,59 @@ class VideoDownloader:
             }
             results.insert(0, merged)
 
-        return results[:15]
+        results = results[:15]
+        # 音频选项追加在末尾：默认选中项仍是最佳视频，不改变现有交互；
+        # 转码依赖 ffmpeg，缺失时不提供，避免选了才报错
+        if self.has_ffmpeg:
+            results.append({
+                "format_id": "audio_mp3",
+                "ext": "mp3",
+                "resolution": "音频",
+                "height": 0,
+                "filesize": None,
+                "filesize_approx": None,
+                "vcodec": "none",
+                "acodec": "mp3",
+                "has_audio": True,
+                "label": "仅音频 MP3",
+            })
+        return results
 
-    def download_video(self, url: str, format_id: str, progress_cb=None) -> dict:
+    def download_video(self, url: str, format_id: str, progress_cb=None, token: str | None = None) -> dict:
         """下载视频到服务器临时目录，返回文件路径和元数据"""
         if not self.has_ffmpeg and "+" in format_id:
             format_id = "best"
 
-        # 每次下载使用唯一文件名，避免并发同名冲突，也便于响应结束后安全删除
-        token = uuid.uuid4().hex[:8]
+        # 每次下载使用唯一文件名，避免并发同名冲突，也便于响应结束后安全删除；
+        # token 由调用方传入时复用，用于容量统计识别“仍在写入”的文件
+        token = token or uuid.uuid4().hex[:8]
+
+        # 分离流（bestvideo+bestaudio）会被 yt-dlp 拆成两段先后下载，
+        # 逐段独立换算会让进度从 99% 掉回 0；这里按段索引映射为整体进度
+        expected_segments = 2 if "+" in format_id else 1
+        segment_index = 0
+        segment_name = ""
+        last_percent = 0
 
         def _report(d):
+            nonlocal segment_index, segment_name, last_percent
             _check_size(d)
-            if progress_cb is not None:
-                progress_cb("downloading", _hook_percent(d))
+            if progress_cb is None:
+                return
+            name = d.get("filename") or ""
+            if name and name != segment_name:
+                if segment_name:
+                    segment_index += 1
+                segment_name = name
+            seg_percent = _hook_percent(d)
+            if seg_percent is None:
+                progress_cb("downloading", None)
+                return
+            index = min(segment_index, expected_segments - 1)
+            percent = (index + seg_percent / 100) / expected_segments * 100
+            # 单调不回退：分片切换与总大小估算抖动都不允许进度倒退
+            last_percent = max(last_percent, min(99, int(percent)))
+            progress_cb("downloading", last_percent)
 
         def _check_size(d):
             if (d.get("downloaded_bytes") or 0) > DOWNLOAD_MAX_BYTES:
@@ -287,6 +381,80 @@ class VideoDownloader:
             "ext": actual_ext,
         }
 
+    def download_audio_file(self, url: str, progress_cb=None, token: str | None = None) -> dict:
+        """下载最佳音频并转码为 MP3，返回文件路径与下载文件名"""
+        if not self.has_ffmpeg:
+            raise ValueError("服务器缺少音频转码组件，暂不支持音频下载")
+
+        token = token or uuid.uuid4().hex[:8]
+        last_percent = 0
+
+        def _report(d):
+            nonlocal last_percent
+            if (d.get("downloaded_bytes") or 0) > DOWNLOAD_MAX_BYTES:
+                raise ValueError("文件超过 2GB 大小上限")
+            if progress_cb is None:
+                return
+            pct = _hook_percent(d)
+            if pct is None:
+                progress_cb("downloading", None)
+                return
+            # 单调不回退，100% 留给 done 终态
+            last_percent = max(last_percent, min(99, pct))
+            progress_cb("downloading", last_percent)
+
+        def _pp(d):
+            # 转码开始时进入处理阶段，避免进度停在 99% 没有任何反馈
+            if progress_cb is not None and d.get("status") == "started":
+                progress_cb("muxing", None)
+
+        ydl_opts = {
+            **_COMMON_YDL_OPTS,
+            "format": "bestaudio/best",
+            "outtmpl": os.path.join(self.DOWNLOAD_DIR, f"%(title).80s-%(id)s-{token}.%(ext)s"),
+            "max_filesize": DOWNLOAD_MAX_BYTES,
+            "progress_hooks": [_report],
+            "ffmpeg_location": self.ffmpeg_path,
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }],
+        }
+        if progress_cb is not None:
+            ydl_opts["postprocessor_hooks"] = [_pp]
+
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except Exception:
+            self._cleanup_partial(token)
+            raise
+
+        if not info:
+            self._cleanup_partial(token)
+            raise ValueError("音频下载失败")
+
+        # 只认本次 token 生成的成品，优先转码后的 mp3，兜底取体积最大的文件
+        candidates = [
+            os.path.join(self.DOWNLOAD_DIR, f)
+            for f in os.listdir(self.DOWNLOAD_DIR)
+            if f"-{token}." in f and not f.endswith((".part", ".ytdl", ".temp"))
+        ]
+        mp3_files = [p for p in candidates if p.lower().endswith(".mp3")]
+        chosen = max(mp3_files or candidates, key=os.path.getsize, default=None)
+        if not chosen:
+            self._cleanup_partial(token)
+            raise ValueError("音频下载失败：未生成文件")
+
+        title = self._sanitize_filename(info.get("title", "audio"))[:120]
+        return {
+            "filepath": chosen,
+            "filename": f"{title}.mp3",
+            "title": info.get("title", "audio"),
+            "ext": "mp3",
+        }
+
     def download_audio(self, url: str) -> str:
         """下载最小音频用于 ASR 转写，调用方负责删除返回的文件"""
         token = uuid.uuid4().hex[:8]
@@ -329,6 +497,9 @@ class VideoDownloader:
 
     def get_direct_url(self, url: str, format_id: str) -> dict:
         """获取视频直链"""
+        # 虚拟音频选项映射到最佳音频流，保证复制直链也拿到纯音频地址
+        if format_id == "audio_mp3":
+            format_id = "bestaudio/best"
         ydl_opts = {
             **_COMMON_YDL_OPTS,
             "format": format_id,
