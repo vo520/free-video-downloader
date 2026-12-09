@@ -45,7 +45,9 @@ class VideoDownloader:
 
     @staticmethod
     def _sanitize_filename(name: str) -> str:
-        return re.sub(r'[\\/*?:"<>|]', "_", name)
+        # 控制字符（含换行）会破坏 Content-Disposition 头，统一替换为下划线
+        cleaned = re.sub(r'[\\/*?:"<>|\x00-\x1f\x7f]', "_", name or "")
+        return re.sub(r"\s+", " ", cleaned).strip(" .") or "video"
 
     @staticmethod
     def _format_filesize(size: Optional[int]) -> str:
@@ -225,7 +227,8 @@ class VideoDownloader:
             self._cleanup_partial(token)
             raise ValueError("下载失败")
 
-        title = self._sanitize_filename(info.get("title", "video"))
+        # 过长的标题在部分系统上会把扩展名截掉，限制长度
+        title = self._sanitize_filename(info.get("title", "video"))[:120]
         ext = info.get("ext", "mp4")
         filepath = ""
 
@@ -247,9 +250,17 @@ class VideoDownloader:
 
         # 以实际落盘文件后缀为准（合流后可能变为 mp4）
         actual_ext = os.path.splitext(filepath)[1].lstrip(".") or ext
+
+        # 文件名带上画质，批量下载多个清晰度时可以直接区分文件
+        height = info.get("height")
+        if not height:
+            requested = info.get("requested_formats") or []
+            height = max((f.get("height") or 0 for f in requested), default=0)
+        quality = f"_{height}p" if height else ""
+
         return {
             "filepath": filepath,
-            "filename": f"{title}.{actual_ext}",
+            "filename": f"{title}{quality}.{actual_ext}",
             "title": info.get("title", "video"),
             "ext": actual_ext,
         }

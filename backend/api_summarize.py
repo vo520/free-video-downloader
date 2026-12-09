@@ -24,6 +24,7 @@ from database import (
     FREE_DAILY_SUMMARY_LIMIT,
 )
 from executors import run_blocking, run_media, run_net
+from summarizer import SUMMARY_MAX_INPUT_CHARS
 from url_guard import extract_first_url, is_public_http_url
 
 router = APIRouter(prefix="/api", tags=["AI 总结"])
@@ -580,13 +581,34 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
 
         summarizer = _get_summarizer()
 
+        # 超长字幕先分块提炼要点：直接截断会丢掉视频中段内容，影响总结与导图质量
+        summary_source = full_text
+        if len(full_text) > SUMMARY_MAX_INPUT_CHARS:
+            yield ServerSentEvent(
+                raw_data=json.dumps(
+                    {"message": "视频字幕较长，正在分段梳理内容，请稍候..."},
+                    ensure_ascii=False,
+                ),
+                event="status",
+            )
+            condensed = ""
+            try:
+                condensed = await run_net(summarizer.summarize_long, full_text, req.language)
+            except Exception:
+                # 分段提炼失败时回退到原有截断逻辑，不阻断总结
+                logger.exception("[Summarize] 分段提炼失败，回退到截断总结")
+            if await request.is_disconnected():
+                return
+            if condensed.strip():
+                summary_source = condensed
+
         # 思维导图与总结互不依赖：提前并发启动，省掉串行等待的 1~2 秒
         mindmap_task = asyncio.create_task(
-            run_net(summarizer.generate_mindmap, full_text, req.language)
+            run_net(summarizer.generate_mindmap, summary_source, req.language)
         )
 
         summary_parts = []
-        async for token in _iter_in_thread(summarizer.summarize_stream, full_text, req.language):
+        async for token in _iter_in_thread(summarizer.summarize_stream, summary_source, req.language):
             summary_started = True
             summary_parts.append(token)
             yield ServerSentEvent(raw_data=json.dumps(token, ensure_ascii=False), event="summary")

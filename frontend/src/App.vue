@@ -75,6 +75,19 @@
       </div>
     </Teleport>
 
+    <!-- 下载发起提示：服务端准备文件期间给出反馈，避免用户反复点击 -->
+    <Teleport to="body">
+      <div v-if="downloadNotice" class="fixed bottom-8 left-1/2 -translate-x-1/2 z-[200] animate-toast-in">
+        <div class="flex items-center gap-3 px-5 py-3 rounded-2xl shadow-xl border bg-blue-50 border-blue-200 text-blue-800">
+          <svg class="w-5 h-5 text-blue-500 animate-spin flex-shrink-0" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+          </svg>
+          <span class="font-medium text-sm">{{ downloadNotice }}</span>
+        </div>
+      </div>
+    </Teleport>
+
     <AuthModal
       :visible="authModalVisible"
       :initialMode="authModalMode"
@@ -138,7 +151,7 @@ onMounted(() => {
   restoreUser()
   checkPaymentResult()
 })
-onBeforeUnmount(() => { document.removeEventListener('keydown', onKeyDown) })
+onBeforeUnmount(() => { document.removeEventListener('keydown', onKeyDown); clearTimeout(downloadNoticeTimer) })
 
 // ===== 用户状态管理 =====
 const currentUser = ref(null)
@@ -354,8 +367,18 @@ function handleReplayHistory(url) {
   handleParse(url)
 }
 
+// ===== 下载发起提示 =====
+const downloadNotice = ref('')
+let downloadNoticeTimer = null
+let lastDownloadAt = {}
+
 function handleDownload(formatId) {
   if (!formatId) return
+  // 同一画质连点会重复触发服务端下载，短暂冷却拦截；切换画质不受影响
+  const now = Date.now()
+  if (now - (lastDownloadAt[formatId] || 0) < 2000) return
+  lastDownloadAt[formatId] = now
+
   // 记录下载历史：失败不影响实际下载
   if (isLoggedIn()) {
     addHistory('download', currentUrl.value, videoData.value?.title || '').catch(() => {})
@@ -364,12 +387,16 @@ function handleDownload(formatId) {
   // 交给浏览器原生下载，避免把整段视频读入前端内存
   const a = document.createElement('a')
   a.href = `/api/download?${params.toString()}`
-  // 新标签页打开：成功时附件直接下载，失败时错误 JSON 不会顶掉当前页面
+  // 新标签页打开：成功时附件直接下载，失败时错误页不会顶掉当前页面
   a.target = '_blank'
   a.rel = 'noopener'
   document.body.appendChild(a)
   a.click()
   a.remove()
+
+  downloadNotice.value = '已开始准备下载，文件较大时需要等待片刻，请勿重复点击'
+  clearTimeout(downloadNoticeTimer)
+  downloadNoticeTimer = setTimeout(() => { downloadNotice.value = '' }, 10000)
 }
 </script>
 

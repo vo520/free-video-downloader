@@ -1,5 +1,6 @@
 import os
 import asyncio
+import html
 import logging
 import threading
 import time
@@ -12,7 +13,7 @@ load_dotenv()
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
@@ -345,9 +346,9 @@ async def download_video_get(
     format_id: str = Query("bestvideo+bestaudio/best", max_length=64, description="格式ID"),
 ):
     """GET 版下载接口，供浏览器原生下载（避免前端把整段视频读入内存）"""
-    _require_same_site(request)
-    _check_download_rate(request)
     try:
+        _require_same_site(request)
+        _check_download_rate(request)
         filepath, filename = await _prepare_download(url, format_id)
         return FileResponse(
             path=filepath,
@@ -355,10 +356,15 @@ async def download_video_get(
             media_type="application/octet-stream",
             background=BackgroundTask(_remove_temp_file, filepath),
         )
-    except HTTPException:
+    except HTTPException as e:
+        # 浏览器导航下载失败时返回可读的错误页，接口调用保持 JSON
+        if _wants_html_error(request):
+            return _download_error_page(e.status_code, _http_error_message(e))
         raise
     except Exception as e:
         logger.warning("[Download] 下载失败: %s", e)
+        if _wants_html_error(request):
+            return _download_error_page(400, "下载失败，请稍后再试")
         raise HTTPException(status_code=400, detail={
             "success": False,
             "error": "下载失败，请稍后再试"
@@ -401,6 +407,43 @@ def _remove_temp_file(path: str):
         os.remove(path)
     except OSError:
         pass
+
+
+def _wants_html_error(request: Request) -> bool:
+    """浏览器以导航方式请求下载（新标签页/隐藏 iframe）时，错误页比原始 JSON 更友好"""
+    dest = (request.headers.get("sec-fetch-dest") or "").lower()
+    if dest in {"document", "iframe", "frame"}:
+        return True
+    accept = (request.headers.get("accept") or "").lower()
+    return "text/html" in accept and "application/json" not in accept
+
+
+def _http_error_message(exc: HTTPException) -> str:
+    detail = exc.detail
+    if isinstance(detail, dict):
+        return str(detail.get("error") or "下载失败，请稍后再试")
+    return str(detail or "下载失败，请稍后再试")
+
+
+def _download_error_page(status_code: int, message: str) -> HTMLResponse:
+    safe_message = html.escape(message)
+    return HTMLResponse(
+        status_code=status_code,
+        content=f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>下载未完成</title>
+<style>
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1e293b}}
+.box{{max-width:420px;margin:16px;padding:32px 28px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;box-shadow:0 10px 30px rgba(15,23,42,.08);text-align:center}}
+h1{{font-size:18px;margin:0 0 12px}}
+p{{font-size:14px;line-height:1.7;color:#475569;margin:0 0 24px;word-break:break-word}}
+a{{display:inline-block;padding:10px 22px;border-radius:999px;background:#2563eb;color:#fff;font-size:14px;text-decoration:none}}
+</style></head><body>
+<div class="box"><h1>下载未完成</h1><p>{safe_message}</p>
+<a href="/">返回首页</a></div>
+</body></html>""",
+    )
 
 
 # 各站点 CDN 的防盗链白名单要求 Referer 来自站点自身域名，

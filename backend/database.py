@@ -415,6 +415,24 @@ def get_user_orders(user_id: int, limit: int = 50, offset: int = 0) -> list[dict
         return [dict(r) for r in rows]
 
 
+def get_pending_orders(
+    older_than_minutes: int = 5, since_days: int = 30, limit: int = 200
+) -> list[dict]:
+    """对账用：取出仍是 pending 的订单，跳过刚下单、webhook 可能仍在途的订单"""
+    limit = max(1, min(int(limit), 1000))
+    older_than_minutes = max(0, int(older_than_minutes))
+    since_days = max(1, int(since_days))
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM orders WHERE status = 'pending' "
+            "AND created_at <= datetime('now', ?) "
+            "AND created_at >= datetime('now', ?) "
+            "ORDER BY id ASC LIMIT ?",
+            (f"-{older_than_minutes} minutes", f"-{since_days} days", limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 _HISTORY_KINDS = ("summary", "translate", "download")
 _HISTORY_MAX_PER_USER = 200
 

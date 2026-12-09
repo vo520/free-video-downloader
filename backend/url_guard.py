@@ -9,8 +9,20 @@ from urllib.parse import urlparse
 from fastapi import HTTPException
 
 _URL_PATTERN = re.compile(r"https?://[^\s]+", re.IGNORECASE)
-# 分享文案里链接后面可能紧跟中文标点或引号
-_TRAILING_CHARS = " \t\r\n)。，,；;！!？?\"'`）】》」』“”‘’〈〉《》<>[]（）"
+# 分享文案里链接后面可能紧跟中文标点或引号（不含括号，括号按配对规则处理）
+_TRAILING_CHARS_NO_BRACKET = " \t\r\n。，,；;！!？?\"'`“”‘’"
+# 右括号 -> (左括号, 右括号)：仅当 URL 内左括号不足以配对时才剥掉末尾右括号
+_BRACKET_PAIRS = {
+    ")": ("(", ")"),
+    "）": ("（", "）"),
+    "]": ("[", "]"),
+    "】": ("【", "】"),
+    ">": ("<", ">"),
+    "》": ("《", "》"),
+    "〉": ("〈", "〉"),
+    "」": ("「", "」"),
+    "』": ("『", "』"),
+}
 # 中文/日文/韩文正文常紧贴在链接后（如“看这个https://x.com/a真的好看”），
 # 没有空白分隔时按首个 CJK 字符截断，避免把后面的文案并入链接
 _CJK_PATTERN = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
@@ -23,7 +35,16 @@ def extract_first_url(text: str) -> str:
     if not match:
         return text
     url = _CJK_PATTERN.split(match.group(0), maxsplit=1)[0]
-    return url.rstrip(_TRAILING_CHARS)
+    # 先剥非括号的标点/空白
+    url = url.rstrip(_TRAILING_CHARS_NO_BRACKET)
+    # 括号只在不配对时剥离：URL 本身可能含合法括号（如 path_(a)），
+    # 而文案后缀如“（见 https://x.com/a）”需要去掉多余的右括号
+    while url and url[-1] in _BRACKET_PAIRS:
+        open_, close = _BRACKET_PAIRS[url[-1]]
+        if url.count(open_) >= url.count(close):
+            break
+        url = url[:-1]
+    return url.rstrip(_TRAILING_CHARS_NO_BRACKET)
 
 
 def _is_blocked_ip(raw: str) -> bool:
