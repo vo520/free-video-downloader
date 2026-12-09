@@ -228,6 +228,65 @@ _inflight_download_bytes = 0
 _inflight_lock = threading.Lock()
 
 
+# ---- 下载进度注册表：原生下载与旁路 SSE 进度流通过前端生成的 pt 关联 ----
+_progress_lock = threading.Lock()
+_download_progress: dict[str, dict] = {}
+_PROGRESS_MAX_ENTRIES = 500
+_PROGRESS_TERMINAL_SECONDS = 30   # 终态保留 30s，供前端收完最后一条事件
+_PROGRESS_STALE_SECONDS = 300     # 非终态 5 分钟无更新视为已死
+_PROGRESS_TERMINAL_STAGES = ("done", "error")
+
+
+def _progress_register(pt: str) -> None:
+    """登记新下载的进度条目；超容量先清过期、再淘汰最旧，防止无效 pt 撑爆内存"""
+    with _progress_lock:
+        now = time.time()
+        for k, v in list(_download_progress.items()):
+            limit = _PROGRESS_TERMINAL_SECONDS if v["stage"] in _PROGRESS_TERMINAL_STAGES else _PROGRESS_STALE_SECONDS
+            if now - v["ts"] > limit:
+                _download_progress.pop(k, None)
+        while len(_download_progress) >= _PROGRESS_MAX_ENTRIES:
+            oldest = min(_download_progress, key=lambda k: _download_progress[k]["ts"])
+            _download_progress.pop(oldest, None)
+        _download_progress[pt] = {
+            "stage": "preparing",
+            "percent": 0,
+            "ts": now,
+            "message": "",
+            "filename": "",
+        }
+
+
+def _progress_update(pt: str, stage: str, percent: int | None = None, message: str = "", filename: str = "") -> None:
+    with _progress_lock:
+        entry = _download_progress.get(pt)
+        if entry is None:
+            return  # 已被清理（过期/终态到期），不再复活
+        entry["stage"] = stage
+        if percent is not None:
+            entry["percent"] = percent
+        if message:
+            entry["message"] = message
+        if filename:
+            entry["filename"] = filename
+        entry["ts"] = time.time()
+
+
+def _progress_snapshot(pt: str) -> dict | None:
+    with _progress_lock:
+        entry = _download_progress.get(pt)
+        return dict(entry) if entry else None
+
+
+def _progress_sweep(now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    with _progress_lock:
+        for k, v in list(_download_progress.items()):
+            limit = _PROGRESS_TERMINAL_SECONDS if v["stage"] in _PROGRESS_TERMINAL_STAGES else _PROGRESS_STALE_SECONDS
+            if now - v["ts"] > limit:
+                _download_progress.pop(k, None)
+
+
 def _require_same_site(request: Request) -> None:
     """GET 下载会被 <img>/<script> 等跨站资源触发，用 Fetch Metadata 拦截非导航请求"""
     site = request.headers.get("sec-fetch-site", "").lower()
