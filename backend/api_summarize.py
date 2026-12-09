@@ -386,10 +386,18 @@ def _get_downloader():
     return _get_downloader._instance
 
 
-async def _record_history(user_id: int, kind: str, url: str, title: str = "") -> None:
+async def _record_history(
+    user_id: int,
+    kind: str,
+    url: str,
+    title: str = "",
+    summary: str = "",
+    mindmap: str = "",
+    language: str = "",
+) -> None:
     """写入历史记录；失败只记日志，不影响总结/翻译主流程"""
     try:
-        await run_blocking(add_history, user_id, kind, url, title)
+        await run_blocking(add_history, user_id, kind, url, title, summary, mindmap, language)
     except Exception:
         logger.debug("写入历史记录失败", exc_info=True)
 
@@ -502,7 +510,16 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
     # 命中缓存直接回放，不消耗额度
     cached = _cache_get(url, req.language)
     if cached:
-        await _record_history(user["id"], "summary", url, req.title)
+        # 顺带把正文与导图落库，供之后跨进程/过期后回放时直接展示
+        await _record_history(
+            user["id"],
+            "summary",
+            url,
+            req.title,
+            summary=cached.get("summary", ""),
+            mindmap=cached.get("mindmap", ""),
+            language=req.language,
+        )
         remaining = await run_blocking(get_summary_remaining, user["id"])
         for event in _emit_cached(cached, remaining):
             yield event
@@ -529,6 +546,8 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
     quota_reserved = True
     summary_started = False
     summary_completed = False
+    # 标记「带导图的历史」是否已落库：正常路径写过后，finally 里不再重复写一次
+    mindmap_history_saved = False
     mindmap_task = None
     try:
         extractor = _get_extractor()
@@ -670,6 +689,48 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
                 _cache_set(url, req.language, subtitle_data, full_summary, "")
             _cache_backfill_mindmap(url, req.language, full_summary, markdown)
 
+        def _persist_mindmap_history(markdown: str) -> None:
+            """断连后导图才生成：补写历史，换设备或服务重启后回放仍能带出导图"""
+            if not markdown:
+                return
+            full_summary = "".join(summary_parts)
+            cached = _cache_get(url, req.language)
+            # 仅当缓存仍是本次总结时才补写：期间若已生成新一版，不能用旧内容覆盖历史
+            if not cached or cached.get("summary") != full_summary:
+                return
+
+            async def _save() -> None:
+                await _record_history(
+                    user["id"],
+                    "summary",
+                    url,
+                    req.title,
+                    summary=full_summary,
+                    mindmap=markdown,
+                    language=req.language,
+                )
+
+            try:
+                task = asyncio.create_task(_save())
+            except RuntimeError:
+                # 事件循环已关闭（服务退出）：放弃补写，不能影响后续的额度退款
+                return
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+
+        # 正文已完整产出：立即落库，即使随后等待导图时客户端断开也能回放；
+        # 导图在正常路径结束时再补写。必须放在上面两个函数定义之后——
+        # 此处是取消点，若在定义前 await，finally 里 summary_completed 为 True
+        # 却引用到未定义的 _backfill_mindmap 会抛 NameError。
+        await _record_history(
+            user["id"],
+            "summary",
+            url,
+            req.title,
+            summary="".join(summary_parts),
+            language=req.language,
+        )
+
         mindmap_md = ""
         # 还在连接时同步等导图，随本次响应一起下发；
         # shield 让外层被取消（断开）时不连带取消后台导图任务
@@ -689,7 +750,19 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
         # 成功产出后写入缓存：之后同一视频直接回放，不再消耗额度
         if summary_parts:
             _cache_set(url, req.language, subtitle_data, "".join(summary_parts), mindmap_md)
-            await _record_history(user["id"], "summary", url, req.title)
+            # 正文在产出时已落库；仅当导图成功生成时才补写一条带导图的记录，
+            # 避免导图失败时做一次完全相同的 DELETE+INSERT
+            if mindmap_md:
+                await _record_history(
+                    user["id"],
+                    "summary",
+                    url,
+                    req.title,
+                    summary="".join(summary_parts),
+                    mindmap=mindmap_md,
+                    language=req.language,
+                )
+                mindmap_history_saved = True
 
     except _StreamFinished:
         pass
@@ -706,12 +779,16 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
                 # 已完成的任务顺带取回异常，避免「Task exception was never retrieved」告警
                 if not mindmap_task.cancelled():
                     exc = mindmap_task.exception()
-                    # 断开时导图可能刚好已完成：结果直接回填缓存，别白白丢弃
+                    # 断开时导图可能刚好已完成：结果直接回填缓存与历史，别白白丢弃
                     if summary_completed and exc is None:
-                        _backfill_mindmap(mindmap_task.result())
+                        markdown = mindmap_task.result()
+                        _backfill_mindmap(markdown)
+                        # 正常路径已带着导图落库时不重复写（同内容 DELETE+INSERT）
+                        if not mindmap_history_saved:
+                            _persist_mindmap_history(markdown)
             elif summary_completed:
                 # 总结已产出、客户端只是断开不再需要本次连接：
-                # 先把总结入库（取消发生在等待导图时，正常写缓存还没执行到），
+                # 先回填缓存与历史（取消发生在等待导图时，正常写库路径还没执行到），
                 # 再保留强引用让导图在后台跑完，完成后回填供下次直接命中
                 _backfill_mindmap("")
                 _background_tasks.add(mindmap_task)
@@ -724,6 +801,7 @@ async def summarize_video(req: SummarizeRequest, request: Request, user: dict | 
                         # 生成失败或服务退出时任务被取消：没有导图可回填
                         return
                     _backfill_mindmap(markdown)
+                    _persist_mindmap_history(markdown)
 
                 mindmap_task.add_done_callback(_on_mindmap_done)
             else:

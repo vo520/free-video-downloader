@@ -55,6 +55,13 @@ def is_bilibili_url(url: str) -> bool:
 
 def api_headers(referer: str = "https://www.bilibili.com/") -> dict:
     """B 站 open API 请求头：view/dm 等接口对无 Cookie 的请求返回 412"""
+    # buvid 过期后沿用静态值的请求更容易被机房 IP 直接判定为异常并返回 412。
+    # 解析、下载、字幕等所有路径都经此取 Cookie，统一在这里续期，
+    # 不能只依赖 parse() 首次调用去刷新，否则冷启动首次下载仍会带旧 Cookie。
+    with _cache_lock:
+        stale = time.time() - _cache["cookie_ts"] > _CACHE_TTL
+    if stale:
+        _refresh_cookie()
     with _cache_lock:
         cookie = _cache["cookie"]
     return {
@@ -91,17 +98,14 @@ def _refresh_cookie() -> None:
             _cache["cookie_ts"] = time.time()
 
 
-def _wbi_keys() -> tuple:
-    """取 wbi img/sub key，30 分钟缓存"""
+def _wbi_keys() -> str:
+    """取 wbi mixin key（img/sub 拼接后截取），30 分钟缓存"""
     with _cache_lock:
         if _cache["wbi"] and time.time() - _cache["wbi_ts"] < _CACHE_TTL:
             return _cache["wbi"]
-    req = urllib.request.Request(
-        "https://api.bilibili.com/x/web-interface/nav",
-        headers={"User-Agent": API_UA, "Referer": "https://www.bilibili.com/"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        payload = json.loads(resp.read().decode())
+    # nav 匿名访问会返回 code=-101，但 data.wbi_img 仍可用；走统一请求封装，
+    # 机房 IP 偶发 412/567 时同样会退避重试
+    payload = _api_get("https://api.bilibili.com/x/web-interface/nav")
     imgs = (payload.get("data") or {}).get("wbi_img") or {}
     img_key = (imgs.get("img_url") or "").rsplit("/", 1)[-1].split(".")[0]
     sub_key = (imgs.get("sub_url") or "").rsplit("/", 1)[-1].split(".")[0]
@@ -125,10 +129,45 @@ def _wbi_sign(params: dict) -> str:
     return urllib.parse.urlencode(params)
 
 
-def _api_get(url: str, headers: dict = None, timeout: int = 15) -> dict:
-    req = urllib.request.Request(url, headers=headers or api_headers())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+def _api_get(url: str, timeout: int = 15) -> dict:
+    """GET 并解析 JSON；机房 IP 偶发 412/429/567 或风控 -352 时退避重试
+
+    view/pagelist 之前只请求一次：机房 IP 一旦被 B 站短时频控，
+    整次解析会直接失败（用户看到的就是「解析失败」），因此与 playurl 一样重试。
+    统一由 api_headers() 取 Cookie，保证重试换 buvid 后真正生效。
+    """
+    last_err = None
+    need_refresh = False
+    for attempt in range(3):
+        if attempt:
+            time.sleep(2 * attempt)
+            if need_refresh:
+                # 只有 Cookie 被判异常（412/429/567/-352）才换 buvid；
+                # 纯网络超时再换 Cookie 只会多一次可能同样超时的请求
+                _refresh_cookie()
+                need_refresh = False
+        try:
+            req = urllib.request.Request(url, headers=api_headers())
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code in (412, 429, 567):
+                last_err = e
+                need_refresh = True
+                continue
+            raise
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
+            # 网络抖动或响应被截断（JSON 解析失败）同样重试，
+            # 避免一次瞬时错误直接判定视频不可用
+            last_err = e
+            continue
+        if payload.get("code") == -352:
+            # -352「风控校验失败」：刷新 Cookie 后重试
+            last_err = ValueError("B 站风控校验失败")
+            need_refresh = True
+            continue
+        return payload
+    raise ValueError(f"B 站接口请求失败：{last_err}")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -278,31 +317,27 @@ def resolve_view(url: str) -> tuple:
 def _playurl(params: dict) -> dict:
     """带 wbi 签名请求 playurl，返回 data 字段；失败抛 ValueError
 
-    服务器 IP 会间歇被 567/412 频控，退避重试；wts 需按次重新签名
+    412/429/567 与风控 -352 的退避重试已统一在 _api_get 内处理（含换 buvid），
+    这里不再重复重试，避免最坏情况把请求放大到 9 次。
     """
-    last_err = None
-    for attempt in range(3):
-        if attempt:
-            time.sleep(2 * attempt)
-        try:
-            payload = _api_get(
-                "https://api.bilibili.com/x/player/wbi/playurl?" + _wbi_sign(params)
-            )
-        except urllib.error.HTTPError as e:
-            if e.code in (412, 429, 567):
-                last_err = e
-                continue
-            raise
-        if payload.get("code") != 0:
-            if payload.get("code") == -10403:
-                # 地区限制是确定性失败，重试无意义；main 会把它透传给用户
-                raise BilibiliUnavailableError("该视频在服务器所在地区不可观看，请换一个视频试试")
-            last_err = ValueError(
-                f"B 站播放接口返回：{payload.get('message') or '未知错误'}"
-            )
-            continue
+    payload = _api_get(
+        "https://api.bilibili.com/x/player/wbi/playurl?" + _wbi_sign(params)
+    )
+    if payload.get("code") == 0:
         return payload.get("data") or {}
-    raise ValueError(f"B 站播放接口请求失败：{last_err}")
+    if payload.get("code") == -10403:
+        # 地区限制是确定性失败，重试无意义；main 会把它透传给用户
+        raise BilibiliUnavailableError("该视频在服务器所在地区不可观看，请换一个视频试试")
+    raise ValueError(f"B 站播放接口返回：{payload.get('message') or '未知错误'}")
+
+
+def _first_playurl(base: dict) -> dict:
+    """首次 playurl 请求（qn=80）；被 v_voucher 拦截（data 无 durl）时退避重试一次"""
+    data = _playurl({**base, "qn": 80})
+    if not data.get("durl"):
+        time.sleep(2)
+        data = _playurl({**base, "qn": 80})
+    return data
 
 
 # CDN 对大区间请求偶发 403/567，按有限区间分块请求（实测 bytes=0-1023 稳定 206）
@@ -439,11 +474,7 @@ class BilibiliParser:
         """按 accept_quality 逐档请求 playurl 取体积，构造与 yt-dlp 一致的格式结构"""
         base = {**_id_params(view), "cid": cid, "fnval": 1,
                 "fourk": 1, "platform": "html5", "high_quality": 1}
-        first = _playurl({**base, "qn": 80})
-        if not first.get("durl"):
-            # 首次请求可能被 v_voucher 拦截（无 durl），与下载路径一致：退避后重试一次
-            time.sleep(2)
-            first = _playurl({**base, "qn": 80})
+        first = _first_playurl(base)
         accept = first.get("accept_quality") or [first.get("quality") or 80]
         formats = []
         seen_qn = set()
@@ -504,11 +535,6 @@ class BilibiliParser:
 
     def parse(self, url: str) -> dict:
         """解析视频信息，不下载文件"""
-        with _cache_lock:
-            cookie_stale = time.time() - _cache["cookie_ts"] > _CACHE_TTL
-        if cookie_stale:
-            _refresh_cookie()
-
         view, cid = resolve_view(url)
         formats = self._fetch_formats(view, cid)
         stat = view.get("stat") or {}
@@ -617,8 +643,8 @@ class BilibiliParser:
             "id": str(season.get("id") or video_id or ""),
             "title": season.get("title") or view.get("title") or "B 站合集",
             "platform": "Bilibili",
-            # 真实合集总数；无法确定时退回实际条目数
-            "playlist_count": total_available or len(items),
+            # 真实合集总数；无法确定时退回实际条目数（字段名与通用平台保持一致）
+            "total": total_available or len(items),
             "truncated": total_available > len(items),
             "items": items,
         }
@@ -628,11 +654,7 @@ class BilibiliParser:
         view, cid = resolve_view(url)
         base = {**_id_params(view), "cid": cid, "fnval": 1,
                 "fourk": 1, "platform": "html5", "high_quality": 1}
-        first = _playurl({**base, "qn": 80})
-        if not first.get("durl"):
-            # 首次请求可能被 v_voucher 拦截（无 durl），退避后重试一次
-            time.sleep(2)
-            first = _playurl({**base, "qn": 80})
+        first = _first_playurl(base)
         qn = self._pick_qn(first, format_id)
         data = first if qn == (first.get("quality") or 0) else _playurl({**base, "qn": qn})
         durl = data.get("durl") or []

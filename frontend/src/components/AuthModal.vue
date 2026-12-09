@@ -1,10 +1,7 @@
 <template>
-  <Teleport to="body">
-    <div v-if="visible" class="fixed inset-0 z-[100] flex items-center justify-center" @click.self="$emit('close')">
-      <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" @click="$emit('close')"></div>
-      <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-md mx-4 overflow-hidden animate-modal-in">
+  <BaseModal :visible="visible" max-width="max-w-md" @close="$emit('close')">
         <!-- Header -->
-        <div class="px-8 pt-8 pb-4">
+        <div class="px-7 pt-7 pb-4">
           <div class="flex items-center justify-between mb-1">
             <h2 class="text-xl font-bold text-text-primary">
               {{ isLogin ? '登录账号' : '注册账号' }}
@@ -21,7 +18,7 @@
         </div>
 
         <!-- Form -->
-        <form @submit.prevent="handleSubmit" class="px-8 pb-8">
+        <form @submit.prevent="handleSubmit" class="px-7 pb-7">
           <div class="space-y-4">
             <div>
               <label class="block text-sm font-medium text-text-primary mb-1.5">邮箱地址</label>
@@ -30,7 +27,7 @@
                 type="email"
                 required
                 placeholder="your@email.com"
-                class="w-full h-11 px-4 rounded-xl border border-border bg-white text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
+                class="w-full h-11 px-4 rounded-xl border border-border bg-white text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary transition-all"
                 :disabled="submitting"
               />
             </div>
@@ -43,7 +40,7 @@
                   required
                   minlength="6"
                   placeholder="至少 6 位密码"
-                  class="w-full h-11 px-4 pr-11 rounded-xl border border-border bg-white text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all"
+                  class="w-full h-11 px-4 pr-11 rounded-xl border border-border bg-white text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary transition-all"
                   :disabled="submitting"
                 />
                 <button type="button" @click="showPassword = !showPassword" class="absolute right-3 top-1/2 -translate-y-1/2 text-text-muted hover:text-text-secondary cursor-pointer">
@@ -82,14 +79,14 @@
             </button>
           </p>
         </form>
-      </div>
-    </div>
-  </Teleport>
+  </BaseModal>
 </template>
 
 <script setup>
 import { ref, watch } from 'vue'
 import { register, login } from '../api/auth'
+import { apiErrorMessage } from '../utils/error.js'
+import BaseModal from './BaseModal.vue'
 
 const props = defineProps({
   visible: Boolean,
@@ -133,20 +130,10 @@ async function handleSubmit() {
     email.value = ''
     password.value = ''
   } catch (err) {
-    const msg = err.response?.data?.detail || err.message || '操作失败'
-    error.value = typeof msg === 'string' ? msg : JSON.stringify(msg)
+    error.value = apiErrorMessage(err, '操作失败')
   } finally {
     submitting.value = false
   }
 }
 </script>
 
-<style scoped>
-@keyframes modal-in {
-  from { opacity: 0; transform: scale(0.95) translateY(10px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
-}
-.animate-modal-in {
-  animation: modal-in 0.2s ease-out;
-}
-</style>

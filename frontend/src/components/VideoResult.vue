@@ -89,14 +89,18 @@
       <div class="mt-6 flex flex-col items-stretch gap-3">
         <button
           @click="$emit('download', selectedFormat)"
-          :disabled="!selectedFormat"
+          :disabled="!selectedFormat || downloading"
           class="w-full inline-flex items-center justify-center gap-2 h-12 px-10 rounded-full bg-primary hover:bg-primary-dark text-white font-medium text-base transition-all disabled:opacity-50 disabled:cursor-not-allowed shadow-md hover:shadow-lg cursor-pointer"
         >
-          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <svg v-if="downloading" class="animate-spin w-5 h-5" fill="none" viewBox="0 0 24 24">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+          </svg>
+          <svg v-else class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
               d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
           </svg>
-          立即下载
+          {{ downloading ? '下载中…' : '立即下载' }}
         </button>
         <!-- 复制直链 -->
         <button
@@ -145,11 +149,14 @@
 <script setup>
 import { ref, computed, onBeforeUnmount } from 'vue'
 import { getDirectUrl } from '../api/video'
+import { apiErrorMessage } from '../utils/error.js'
 
 const props = defineProps({
   video: { type: Object, required: true },
   videoUrl: { type: String, default: '' },
   summarizing: Boolean,
+  // 有下载任务在进行时禁用主下载按钮，配合全局进度浮层
+  downloading: Boolean,
 })
 defineEmits(['download', 'summarize'])
 
@@ -240,10 +247,7 @@ async function handleCopyDirectUrl() {
   } catch (err) {
     // 主动取消不算错误，静默返回
     if (err?.code === 'ERR_CANCELED') return
-    directError.value = err.response?.data?.detail?.error
-      || err.response?.data?.detail
-      || err.message
-      || '获取直链失败'
+    directError.value = apiErrorMessage(err, '获取直链失败')
   } finally {
     // 仅最新一次请求负责复位 loading，避免旧请求取消时误关新请求的加载态
     if (directController === controller) directLoading.value = false

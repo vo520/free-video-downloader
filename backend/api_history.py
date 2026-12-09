@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from auth import get_current_user
-from database import add_history, list_history
+from database import add_history, get_history_summary, list_history
 from executors import run_blocking
 from url_guard import extract_first_url
 
@@ -29,6 +29,19 @@ async def get_history(
 ):
     items = await run_blocking(list_history, user["id"], kind, limit, offset)
     return {"success": True, "data": items}
+
+
+@router.get("/summary")
+async def get_saved_summary(
+    url: str = Query(min_length=1, max_length=2048),
+    user: dict = Depends(get_current_user),
+):
+    """读取该用户此链接已持久化的总结正文，前端回放时直接展示、不再调用模型"""
+    target = extract_first_url(url)
+    if not target:
+        raise HTTPException(status_code=400, detail="链接不能为空")
+    item = await run_blocking(get_history_summary, user["id"], target)
+    return {"success": True, "data": item or None}
 
 
 @router.post("")

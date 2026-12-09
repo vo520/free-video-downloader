@@ -508,6 +508,10 @@ class SubtitleExtractor:
                 # 滚动字幕相邻块常重复上一行或整体包含上一条：先做重叠合并，再决定是否丢弃
                 if last_text is not None:
                     if text == last_text or last_text.endswith(text):
+                        # 重复/回退的滚动块不新增文本，但时间紧接时仍要顺延结束时间，
+                        # 否则末句会在最后一条重复字幕处提前结束（导出的 SRT/VTT 时长变短）
+                        if segments and start <= segments[-1]["end"] + 0.5:
+                            segments[-1]["end"] = round(end, 2)
                         continue
                     if text.startswith(last_text):
                         # 后一块是前一块的延长版，直接替换上一条并延长时间

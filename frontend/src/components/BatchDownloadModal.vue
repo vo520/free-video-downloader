@@ -1,8 +1,5 @@
 <template>
-  <Teleport to="body">
-    <div v-if="visible" class="fixed inset-0 z-[100] flex items-center justify-center" @click.self="$emit('close')">
-      <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" @click="$emit('close')"></div>
-      <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-2xl mx-4 overflow-hidden animate-modal-in">
+  <BaseModal :visible="visible" max-width="max-w-2xl" @close="$emit('close')">
         <!-- Header -->
         <div class="px-7 pt-7 pb-4">
           <div class="flex items-center justify-between mb-1">
@@ -95,7 +92,7 @@
               <template v-if="item.data">
                 <select
                   v-model="item.formatId"
-                  class="h-8 max-w-[150px] px-2 rounded-lg border border-border text-xs text-text-primary bg-white focus:outline-none focus:border-primary cursor-pointer"
+                  class="h-8 max-w-[150px] px-2 rounded-lg border border-border text-xs text-text-primary bg-white focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary cursor-pointer"
                 >
                   <option v-for="fmt in item.data.formats || []" :key="fmt.format_id" :value="fmt.format_id">
                     {{ fmt.label }}
@@ -103,7 +100,8 @@
                 </select>
                 <button
                   @click="downloadItem(item)"
-                  class="flex-shrink-0 inline-flex items-center gap-1 h-8 px-3.5 rounded-full bg-primary hover:bg-primary-dark text-white text-xs font-medium transition-colors cursor-pointer"
+                  :disabled="downloadingAll"
+                  class="flex-shrink-0 inline-flex items-center gap-1 h-8 px-3.5 rounded-full bg-primary hover:bg-primary-dark text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
@@ -136,9 +134,7 @@
             <p class="mt-2 text-xs text-text-muted text-center">批量下载由浏览器逐个保存文件，首次可能提示「允许下载多个文件」</p>
           </div>
         </div>
-      </div>
-    </div>
-  </Teleport>
+  </BaseModal>
 </template>
 
 <script setup>
@@ -147,6 +143,9 @@ import { parseVideo } from '../api/video'
 import { isLoggedIn } from '../api/auth'
 import { addHistory } from '../api/history'
 import { extractUrls } from '../utils/url.js'
+import { apiErrorMessage } from '../utils/error.js'
+import { createProgressToken, startDownloadProgress } from '../composables/useDownloadProgress.js'
+import BaseModal from './BaseModal.vue'
 
 const props = defineProps({
   visible: Boolean,
@@ -170,6 +169,10 @@ let downloadSeq = 0
 
 const readyItems = computed(() => items.value.filter((it) => it.data))
 const downloadedIframes = []
+// iframe 兜底回收定时器：附件下载不一定会触发 load，不回收会让隐藏 iframe 越积越多
+const iframeTimers = new Set()
+// 同一链接 + 画质在 2s 内重复触发直接忽略，避免连点产生重复下载与重复历史
+const lastDownloadAt = {}
 
 function reset() {
   seq++ // 终止进行中的解析
@@ -234,10 +237,7 @@ async function startParse() {
     } catch (err) {
       if (current !== seq) return
       item.status = 'error'
-      const detail = err.response?.data?.detail
-      item.error = (typeof detail === 'string' ? detail : detail?.error)
-        || err.message
-        || '解析失败'
+      item.error = apiErrorMessage(err, '解析失败')
     }
   }
   if (current === seq) {
@@ -246,30 +246,49 @@ async function startParse() {
   }
 }
 
-function triggerDownload(url, formatId) {
+function triggerDownload(url, formatId, title) {
   // 隐藏 iframe 触发下载：附件响应不会替换当前页面，失败时的 JSON 也只落在不可见 iframe 内
   const params = new URLSearchParams({ url, format_id: formatId })
+  // 附带 pt 并订阅 SSE，任务进度统一展示在全局 DownloadProgress 卡片
+  const pt = createProgressToken()
+  params.set('pt', pt)
+  startDownloadProgress(pt, title)
   const iframe = document.createElement('iframe')
   iframe.style.display = 'none'
+  let timer = null
   // 响应结束后立即回收，避免同一次会话里反复批量下载导致隐藏 iframe 持续累积
-  iframe.addEventListener('load', () => {
+  const cleanup = () => {
     iframe.remove()
     const idx = downloadedIframes.indexOf(iframe)
     if (idx >= 0) downloadedIframes.splice(idx, 1)
-  })
+    if (timer) {
+      clearTimeout(timer)
+      iframeTimers.delete(timer)
+      timer = null
+    }
+  }
+  iframe.addEventListener('load', cleanup)
   iframe.src = `/api/download?${params.toString()}`
   document.body.appendChild(iframe)
   downloadedIframes.push(iframe)
+  // 附件响应可能不触发 load，兜底 60s 后同样回收，防止 iframe 永久驻留
+  timer = setTimeout(cleanup, 60000)
+  iframeTimers.add(timer)
 }
 
 function downloadItem(item) {
   if (!item?.data) return
   const formatId = item.formatId || item.data.formats?.[0]?.format_id || ''
   if (!formatId) return
+  // 与单条下载一致的连点冷却：重复触发会重复下载并重复写历史
+  const key = `${item.url}|${formatId}`
+  const now = Date.now()
+  if (now - (lastDownloadAt[key] || 0) < 2000) return
+  lastDownloadAt[key] = now
   if (isLoggedIn()) {
     addHistory('download', item.url, item.data.title || '').catch(() => {})
   }
-  triggerDownload(item.url, formatId)
+  triggerDownload(item.url, formatId, item.data.title || item.url)
 }
 
 async function downloadAll() {
@@ -296,15 +315,8 @@ onBeforeUnmount(() => {
   seq++
   downloadSeq++
   downloadedIframes.forEach((el) => el.remove())
+  iframeTimers.forEach((t) => clearTimeout(t))
+  iframeTimers.clear()
 })
 </script>
 
-<style scoped>
-@keyframes modal-in {
-  from { opacity: 0; transform: scale(0.95) translateY(10px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
-}
-.animate-modal-in {
-  animation: modal-in 0.2s ease-out;
-}
-</style>

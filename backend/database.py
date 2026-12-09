@@ -67,6 +67,16 @@ def _ensure_columns(conn):
             "created_at": "TEXT",
             "updated_at": "TEXT",
         },
+        "history": {
+            # 持久化总结正文与导图：回放历史时直接展示，无需再次调用模型
+            "summary": "TEXT",
+            "mindmap": "TEXT",
+            "language": "TEXT",
+        },
+        "shares": {
+            # 分享快照同样存储导图；建表早于该字段的旧库需补列
+            "mindmap": "TEXT",
+        },
         "orders": {
             "currency": "TEXT DEFAULT 'cny'",
             "status": "TEXT DEFAULT 'pending'",
@@ -123,6 +133,9 @@ def init_db():
                 kind TEXT NOT NULL,
                 url TEXT NOT NULL,
                 title TEXT,
+                summary TEXT,
+                mindmap TEXT,
+                language TEXT,
                 created_at TEXT DEFAULT (datetime('now')),
                 FOREIGN KEY (user_id) REFERENCES users(id)
             );
@@ -437,7 +450,15 @@ _HISTORY_KINDS = ("summary", "translate", "download")
 _HISTORY_MAX_PER_USER = 200
 
 
-def add_history(user_id: int, kind: str, url: str, title: str = "") -> None:
+def add_history(
+    user_id: int,
+    kind: str,
+    url: str,
+    title: str = "",
+    summary: str = "",
+    mindmap: str = "",
+    language: str = "",
+) -> None:
     """记录一次总结/下载；同一用户同一链接同类型只保留最新一条，并限制总条数"""
     if kind not in _HISTORY_KINDS:
         return
@@ -447,8 +468,17 @@ def add_history(user_id: int, kind: str, url: str, title: str = "") -> None:
             (user_id, kind, url),
         )
         conn.execute(
-            "INSERT INTO history (user_id, kind, url, title) VALUES (?, ?, ?, ?)",
-            (user_id, kind, url, (title or "")[:200]),
+            "INSERT INTO history (user_id, kind, url, title, summary, mindmap, language) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                user_id,
+                kind,
+                url,
+                (title or "")[:200],
+                summary or "",
+                mindmap or "",
+                language or "",
+            ),
         )
         # 防止历史无限增长：只保留该用户最近的 N 条
         conn.execute(
@@ -471,6 +501,18 @@ def list_history(user_id: int, kind: str = "", limit: int = 20, offset: int = 0)
     with get_db() as conn:
         rows = conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
+
+
+def get_history_summary(user_id: int, url: str, kind: str = "summary") -> dict | None:
+    """取该用户某链接已持久化的总结正文，供回放时直接展示、跳过模型调用"""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT title, summary, mindmap, language, created_at FROM history "
+            "WHERE user_id = ? AND kind = ? AND url = ? AND summary <> '' "
+            "ORDER BY id DESC LIMIT 1",
+            (user_id, kind, url),
+        ).fetchone()
+        return dict(row) if row else None
 
 
 def create_share(user_id: int, url: str, title: str, summary: str, mindmap: str = "") -> str:

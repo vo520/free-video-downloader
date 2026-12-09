@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from api_summarize import get_cached_summary
 from auth import get_current_user
-from database import create_share, get_share
+from database import create_share, get_history_summary, get_share
 from executors import run_blocking
 from url_guard import extract_first_url, is_public_http_url
 
@@ -37,7 +37,12 @@ async def create_summary_share(req: ShareRequest, user: dict = Depends(get_curre
         raise HTTPException(status_code=400, detail="仅支持公网 http/https 链接")
     entry = get_cached_summary(url)
     if not entry or not (entry.get("summary") or "").strip():
-        raise HTTPException(status_code=400, detail="请先生成 AI 总结后再分享")
+        # 内存缓存过期（或服务重启）后，历史存档仍可直接回放展示；
+        # 分享同样回退到该用户已持久化的正文，避免「能看却不能分享」的不一致
+        saved = await run_blocking(get_history_summary, user["id"], url)
+        if not saved or not (saved.get("summary") or "").strip():
+            raise HTTPException(status_code=400, detail="请先生成 AI 总结后再分享")
+        entry = saved
     share_id = await run_blocking(
         create_share,
         user["id"],

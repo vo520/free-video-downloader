@@ -92,6 +92,7 @@
 
 <script setup>
 import { ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { formatDate } from '../utils/date.js'
 
 const props = defineProps({
   user: { type: Object, default: null },
@@ -106,12 +107,6 @@ const menuRef = ref(null)
 watch(() => props.user, () => {
   menuOpen.value = false
 })
-
-function formatDate(isoStr) {
-  if (!isoStr) return ''
-  const d = new Date(isoStr)
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
 
 function handleClickOutside(e) {
   if (menuRef.value && !menuRef.value.contains(e.target)) {

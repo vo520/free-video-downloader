@@ -1,5 +1,6 @@
 <template>
   <div class="min-h-screen flex flex-col bg-bg-main">
+    <ToastHost />
     <AppHeader
       :user="currentUser"
       @login="showAuthModal('login')"
@@ -11,12 +12,14 @@
     <main class="flex-1">
       <HeroSection
         @parse="handleParse"
-        @batch="openBatch"
+        @batch="batchInitialUrls = []; batchVisible = true"
         @playlist="handlePlaylist"
         :loading="loading"
         :playlist-loading="playlistLoading"
         :compact="!!videoData"
-        :showSlogan="!videoData || demoMode"
+        :showSlogan="!videoData"
+        :error="heroError"
+        @clear-error="heroError = false"
       />
       <!-- 视频信息 + AI 总结：左右双栏同屏布局 -->
       <section v-if="videoData" class="py-4 sm:py-6 bg-white">
@@ -28,6 +31,7 @@
                 :video="videoData"
                 :video-url="currentUrl"
                 :summarizing="summarizing"
+                :downloading="downloading"
                 @download="handleDownload"
                 @summarize="handleSummarize"
               />
@@ -38,10 +42,12 @@
                 :videoUrl="currentUrl"
                 :videoTitle="videoData.title"
                 :user="currentUser"
+                :initial-summary="currentSavedSummary?.summary || ''"
+                :initial-mindmap="currentSavedSummary?.mindmap || ''"
                 :key="summaryKey"
-                @loading-change="handleSummarizeLoadingChange"
+                @loading-change="summarizing = $event"
                 @need-login="handleNeedLogin"
-                @need-vip="handleNeedVip"
+                @need-vip="handleOpenVip"
               />
             </div>
           </div>
@@ -56,26 +62,7 @@
     <AppFooter />
 
     <!-- 支付成功/取消提示 -->
-    <Teleport to="body">
-      <div v-if="paymentToast" class="fixed top-20 left-1/2 -translate-x-1/2 z-[200] animate-toast-in">
-        <div :class="[
-          'flex items-center gap-3 px-6 py-4 rounded-2xl shadow-xl border',
-          paymentToastClass
-        ]">
-          <svg v-if="paymentToast === 'success'" class="w-5 h-5 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-          </svg>
-          <svg v-else-if="paymentToast === 'processing'" class="w-5 h-5 text-blue-500 animate-spin" fill="none" viewBox="0 0 24 24">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-          </svg>
-          <svg v-else class="w-5 h-5" :class="paymentToast === 'failed' ? 'text-red-500' : 'text-orange-500'" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z" />
-          </svg>
-          <span class="font-medium text-sm">{{ paymentToastText }}</span>
-        </div>
-      </div>
-    </Teleport>
+    <PaymentToast :type="paymentToast" />
 
     <!-- 下载进度浮层：SSE 旁路流驱动，展示准备/下载/合并三态 -->
     <DownloadProgress :tasks="downloadTasks" @dismiss="removeTask" />
@@ -96,12 +83,12 @@
       @replay="handleReplayHistory"
     />
 
-    <BatchDownloadModal :visible="batchVisible" :initial-urls="batchInitialUrls" @close="closeBatch" />
+    <BatchDownloadModal :visible="batchVisible" :initial-urls="batchInitialUrls" @close="batchVisible = false; batchInitialUrls = []" />
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import AppHeader from './components/AppHeader.vue'
 import HeroSection from './components/HeroSection.vue'
 import FeatureSection from './components/FeatureSection.vue'
@@ -114,41 +101,29 @@ import AuthModal from './components/AuthModal.vue'
 import UserCenterModal from './components/UserCenterModal.vue'
 import BatchDownloadModal from './components/BatchDownloadModal.vue'
 import DownloadProgress from './components/DownloadProgress.vue'
+import ToastHost from './components/ToastHost.vue'
+import PaymentToast from './components/PaymentToast.vue'
 // 视频信息与 AI 总结仅在解析成功后挂载，拆成异步块，避免 markmap/marked 等大依赖进入首屏
 const VideoResult = defineAsyncComponent(() => import('./components/VideoResult.vue'))
 const VideoSummary = defineAsyncComponent(() => import('./components/VideoSummary.vue'))
 import { parseVideo, parsePlaylist } from './api/video.js'
 import { getSavedUser, fetchMe, logout as logoutApi, isLoggedIn } from './api/auth.js'
-import { createCheckoutSession, getOrders } from './api/payment.js'
-import { addHistory } from './api/history.js'
+import { createCheckoutSession } from './api/payment.js'
+import { addHistory, getSavedSummary } from './api/history.js'
+import { normalizeUrl, extractFirstUrl } from './utils/url.js'
+import { apiErrorMessage } from './utils/error.js'
+import { toast } from './utils/toast.js'
+import { useDownloadProgress } from './composables/useDownloadProgress.js'
+import { usePaymentReturn } from './composables/usePaymentReturn.js'
 
-const demoMode = ref(false)
-let enterCount = 0
-let enterTimer = null
-
-function onKeyDown(e) {
-  if (e.key === 'Enter' && !e.target.matches('input, textarea, [contenteditable]')) {
-    enterCount++
-    clearTimeout(enterTimer)
-    if (enterCount >= 3) {
-      demoMode.value = !demoMode.value
-      enterCount = 0
-    } else {
-      enterTimer = setTimeout(() => { enterCount = 0 }, 800)
-    }
-  }
-}
+const { downloadTasks, createProgressToken, startDownloadProgress, removeTask, dispose: disposeProgress } = useDownloadProgress()
 
 onMounted(() => {
-  document.addEventListener('keydown', onKeyDown)
   restoreUser()
   checkPaymentResult()
 })
 onBeforeUnmount(() => {
-  document.removeEventListener('keydown', onKeyDown)
-  progressStreams.forEach(es => es.close())
-  progressStreams.clear()
-  downloadTasks.forEach(t => clearTimeout(t.armTimer))
+  disposeProgress()
 })
 
 // ===== 用户状态管理 =====
@@ -175,10 +150,6 @@ function handleNeedLogin(options) {
   // 局部接口已判定登录失效并清理 Token 时，同步复位用户态，避免头部仍显示已登录
   if (!isLoggedIn()) currentUser.value = null
   showAuthModal('login')
-}
-
-function handleNeedVip() {
-  handleOpenVip()
 }
 
 function handleAuthSuccess(user) {
@@ -212,20 +183,6 @@ async function restoreUser() {
 
 // ===== VIP 购买 =====
 const vipLoading = ref(false)
-// 支付是整页跳转，跳转前暂存当前视频，支付成功回跳后自动恢复解析与总结
-const VIP_RETURN_KEY = 'vip_return_video'
-
-function takeVipReturnUrl() {
-  try {
-    const raw = sessionStorage.getItem(VIP_RETURN_KEY)
-    sessionStorage.removeItem(VIP_RETURN_KEY)
-    if (!raw) return ''
-    const { url } = JSON.parse(raw)
-    return typeof url === 'string' ? url : ''
-  } catch {
-    return ''
-  }
-}
 
 async function handleOpenVip() {
   if (vipLoading.value) return
@@ -236,111 +193,64 @@ async function handleOpenVip() {
   vipLoading.value = true
   try {
     const { checkout_url } = await createCheckoutSession('monthly')
-    if (videoData.value && currentUrl.value) {
-      try {
-        sessionStorage.setItem(VIP_RETURN_KEY, JSON.stringify({ url: currentUrl.value }))
-      } catch {}
-    }
+    if (videoData.value && currentUrl.value) saveVipReturnUrl(currentUrl.value)
     window.location.href = checkout_url
   } catch (err) {
     vipLoading.value = false
-    const msg = err.response?.data?.detail || err.message || '创建支付失败'
-    alert(typeof msg === 'string' ? msg : JSON.stringify(msg))
+    const msg = apiErrorMessage(err, '创建支付失败')
+    toast(msg)
   }
 }
 
 // ===== 支付结果处理 =====
-const paymentToast = ref(null)
-
-const paymentToastClass = computed(() => {
-  if (paymentToast.value === 'success') return 'bg-green-50 border-green-200 text-green-800'
-  if (paymentToast.value === 'processing') return 'bg-blue-50 border-blue-200 text-blue-800'
-  if (paymentToast.value === 'failed') return 'bg-red-50 border-red-200 text-red-800'
-  return 'bg-orange-50 border-orange-200 text-orange-800'
+// 回跳后轮询订单确认到账并同步用户态，成功后经 onPaid 恢复购买前的视频
+const { paymentToast, saveVipReturnUrl, checkPaymentResult } = usePaymentReturn({
+  currentUser,
+  onPaid: (returnUrl) => handleParse(returnUrl),
 })
-
-const paymentToastText = computed(() => {
-  if (paymentToast.value === 'success') return 'VIP 开通成功！已为你激活全部高级功能'
-  if (paymentToast.value === 'processing') return '支付成功，正在确认订单...'
-  if (paymentToast.value === 'failed') return '订单支付未完成，请重新尝试开通'
-  if (paymentToast.value === 'pending') return '支付已完成，VIP 稍后自动开通，请稍后刷新查看'
-  return '支付已取消，你可以随时再次开通'
-})
-
-async function checkPaymentResult() {
-  const params = new URLSearchParams(window.location.search)
-  const payment = params.get('payment')
-  const orderNo = params.get('order_no') || ''
-  if (payment !== 'success' && payment !== 'cancel') return
-  window.history.replaceState({}, '', window.location.pathname)
-
-  if (payment === 'cancel') {
-    sessionStorage.removeItem(VIP_RETURN_KEY)
-    paymentToast.value = 'cancel'
-    setTimeout(() => { paymentToast.value = null }, 5000)
-    return
-  }
-
-  paymentToast.value = 'processing'
-  if (!isLoggedIn()) {
-    setTimeout(() => { paymentToast.value = null }, 5000)
-    return
-  }
-
-  // Stripe webhook 可能晚于浏览器回跳，轮询本次订单状态确认是否已到账。
-  // 续费用户回跳时 is_vip 本就为 true，只看权益会误报成功，必须优先按 order_no 判断
-  for (let i = 0; i < 5; i++) {
-    try {
-      const [me, orders] = await Promise.all([
-        fetchMe(),
-        orderNo ? getOrders() : Promise.resolve(null),
-      ])
-      currentUser.value = me
-      const order = orders?.find((o) => o.order_no === orderNo)
-      if (order && ['failed', 'expired', 'rejected'].includes(order.status)) {
-        sessionStorage.removeItem(VIP_RETURN_KEY)
-        paymentToast.value = 'failed'
-        setTimeout(() => { paymentToast.value = null }, 6000)
-        return
-      }
-      // 有订单号时以订单状态为准；无订单号（如手动带参访问）退回权益判断
-      if (order ? order.status === 'paid' : !!me?.is_vip) {
-        paymentToast.value = 'success'
-        // 支付成功回跳：恢复购买前正在查看的视频，自动重新解析并生成总结
-        const returnUrl = takeVipReturnUrl()
-        if (returnUrl) handleParse(returnUrl)
-        setTimeout(() => { paymentToast.value = null }, 5000)
-        return
-      }
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-  }
-
-  // 轮询超时：webhook 可能仍在处理中，提示稍后刷新
-  paymentToast.value = 'pending'
-  setTimeout(() => { paymentToast.value = null }, 6000)
-}
 
 // ===== 视频功能 =====
 const loading = ref(false)
+// 解析失败时给 Hero 输入框加红色描边，用户重新输入即清除
+const heroError = ref(false)
 const videoData = ref(null)
 const currentUrl = ref('')
 const summaryKey = ref(0)
+// 已持久化的历史总结：按 URL 缓存，命中时 VideoSummary 直接展示、不再调用模型
+const savedSummaryMap = ref({})
+const currentSavedSummary = computed(() => savedSummaryMap.value[currentUrl.value] || null)
 // 解析请求序号：只接受最后一次请求的结果，避免慢响应覆盖新视频
 let parseSeq = 0
+// 历史回放序号：取存档是异步的，期间用户发起新解析或再次回放时丢弃旧结果
+let replaySeq = 0
 const summarizing = ref(false)
+// 存在未终态的下载任务时，主下载按钮进入 loading/disabled
+const downloading = computed(() => downloadTasks.some((t) => !t.settled))
+
+// 清除某 URL 的历史总结存档：手动重新总结或普通解析时，确保真正调用模型刷新
+function clearSavedSummary(url) {
+  if (!url || !savedSummaryMap.value[url]) return
+  const next = { ...savedSummaryMap.value }
+  delete next[url]
+  savedSummaryMap.value = next
+}
 
 function handleSummarize() {
+  clearSavedSummary(currentUrl.value)
   summaryKey.value++
 }
 
-function handleSummarizeLoadingChange(isLoading) {
-  summarizing.value = isLoading
-}
-
-async function handleParse(url) {
+async function handleParse(url, keepSaved = false) {
+  // 新解析开始即作废仍在取存档的回放，避免旧回放稍后反过来覆盖当前视频
+  replaySeq++
+  // 入口可能收到整段分享文案（含中文前缀），用 extractFirstUrl 提取而非直接归一化
+  url = extractFirstUrl(url)
+  if (!url) return
+  // 普通解析（搜索/重试）不套用历史存档，避免展示旧结果而不刷新
+  if (!keepSaved) clearSavedSummary(url)
   const seq = ++parseSeq
   loading.value = true
+  heroError.value = false
   videoData.value = null
   currentUrl.value = url
   try {
@@ -350,127 +260,60 @@ async function handleParse(url) {
       videoData.value = res.data
       summaryKey.value++
     } else {
-      alert('解析失败：' + (res.error || '未知错误'))
+      heroError.value = true
+      toast('解析失败：' + (res.error || '未知错误'))
     }
   } catch (err) {
     if (seq !== parseSeq) return
-    const msg = err.response?.data?.detail?.error || err.response?.data?.detail || err.message
-    alert('解析失败：' + msg)
+    heroError.value = true
+    const msg = apiErrorMessage(err, '未知错误')
+    toast('解析失败：' + msg)
   } finally {
     if (seq === parseSeq) loading.value = false
   }
 }
 
-function openBatch() {
-  batchInitialUrls.value = []
-  batchVisible.value = true
-}
-
-function closeBatch() {
-  batchVisible.value = false
-  batchInitialUrls.value = []
-}
-
 // 合集解析：拿到条目链接后预填进批量下载弹窗，复用其解析、选格式、批量下载流程
 async function handlePlaylist(url) {
-  if (playlistLoading.value) return
+  url = extractFirstUrl(url)
+  if (!url || playlistLoading.value) return
   playlistLoading.value = true
   try {
     const res = await parsePlaylist(url, 10)
     const items = res?.data?.items || []
     if (!res?.success || !items.length) {
-      alert('合集解析失败：' + (res?.error || '未识别到可用视频'))
+      toast('合集解析失败：' + (res?.error || '未识别到可用视频'))
       return
     }
     batchInitialUrls.value = items.map((it) => it.url).filter(Boolean)
     batchVisible.value = true
   } catch (err) {
-    const detail = err.response?.data?.detail
-    const msg = (typeof detail === 'string' ? detail : detail?.error) || err.message || '合集解析失败'
-    alert('合集解析失败：' + msg)
+    const msg = apiErrorMessage(err, '合集解析失败')
+    toast('合集解析失败：' + msg)
   } finally {
     playlistLoading.value = false
   }
 }
 
-function handleReplayHistory(url) {
+async function handleReplayHistory(url) {
   if (!url) return
   userCenterVisible.value = false
-  handleParse(url)
+  const target = normalizeUrl(url)
+  if (!target) return
+  // 当前页已是该视频：直接复用已解析数据与已生成的总结，避免重复解析和重新调用模型（省 token/算力）
+  if (videoData.value && target === currentUrl.value) return
+  // 先取已持久化的总结正文：命中则解析视频信息后直接展示存档，彻底不碰模型
+  const seq = ++replaySeq
+  const saved = await getSavedSummary(target)
+  if (seq !== replaySeq) return
+  const next = { ...savedSummaryMap.value }
+  if (saved && saved.summary) next[target] = saved
+  else delete next[target]
+  savedSummaryMap.value = next
+  handleParse(target, true)
 }
 
-// ===== 下载进度（SSE 旁路流：文件仍走浏览器原生下载） =====
-const downloadTasks = reactive([])
-const progressStreams = new Map()
-let downloadTaskSeq = 0
 let lastDownloadAt = {}
-
-function removeTask(id) {
-  const i = downloadTasks.findIndex(t => t.id === id)
-  if (i >= 0) downloadTasks.splice(i, 1)
-}
-
-function settleTask(t, status, message) {
-  if (t.settled) return
-  t.settled = true
-  t.status = status
-  if (message) t.message = message
-  clearTimeout(t.armTimer)
-  progressStreams.get(t.id)?.close()
-  progressStreams.delete(t.id)
-  // 终态卡片停留 5s 后自动消失
-  setTimeout(() => removeTask(t.id), 5000)
-}
-
-// 后端 pt 只接受 UUID 格式；非安全上下文的浏览器没有 randomUUID，
-// 用 getRandomValues 生成等价格式，避免 422 把下载请求本身打回
-function createProgressToken() {
-  if (globalThis.crypto?.randomUUID) return crypto.randomUUID()
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  bytes[6] = (bytes[6] & 0x0f) | 0x40
-  bytes[8] = (bytes[8] & 0x3f) | 0x80
-  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-}
-
-function startDownloadProgress(pt, fallbackTitle) {
-  const t = reactive({
-    id: `${pt}-${++downloadTaskSeq}`,
-    pt,
-    stage: 'preparing',
-    percent: 0,
-    determinate: false,
-    message: '',
-    title: fallbackTitle,
-    status: 'active',
-    settled: false,
-    armTimer: null,
-  })
-  downloadTasks.push(t)
-  // 60s 无任何事件视为流已死：报错收口，避免卡片永久转圈
-  const arm = () => {
-    clearTimeout(t.armTimer)
-    t.armTimer = setTimeout(() => settleTask(t, 'failed', '进度连接中断'), 60000)
-  }
-  arm()
-  const es = new EventSource(`/api/download/progress?pt=${encodeURIComponent(pt)}`)
-  progressStreams.set(t.id, es)
-  es.addEventListener('progress', (ev) => {
-    arm()
-    let data
-    try { data = JSON.parse(ev.data) } catch { return }
-    if (data.stage) t.stage = data.stage
-    // 总大小未知时后端只推 stage（percent 保持 0），0 不视为可确定进度
-    if (typeof data.percent === 'number' && data.percent > 0) { t.percent = data.percent; t.determinate = true }
-    if (data.message) t.message = data.message
-    if (data.stage === 'done') settleTask(t, 'success')
-    else if (data.stage === 'error') settleTask(t, 'failed', data.message)
-  })
-  es.onerror = () => {
-    // 正常终态已在 settle 中关流；走到这里说明连接异常断开
-    settleTask(t, 'failed', '进度连接中断')
-  }
-}
 
 function handleDownload(formatId) {
   if (!formatId) return

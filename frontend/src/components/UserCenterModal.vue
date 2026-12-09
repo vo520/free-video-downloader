@@ -1,8 +1,5 @@
 <template>
-  <Teleport to="body">
-    <div v-if="visible" class="fixed inset-0 z-[100] flex items-center justify-center" @click.self="$emit('close')">
-      <div class="absolute inset-0 bg-black/40 backdrop-blur-sm" @click="$emit('close')"></div>
-      <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-lg mx-4 overflow-hidden animate-modal-in">
+  <BaseModal :visible="visible" max-width="max-w-lg" @close="$emit('close')">
         <!-- Header -->
         <div class="px-7 pt-7 pb-4">
           <div class="flex items-center justify-between mb-1">
@@ -125,24 +122,23 @@
                   <p class="text-xs text-text-muted mt-0.5 truncate">{{ hostOf(item.url) }} · {{ formatDateTime(item.created_at) }}</p>
                 </div>
                 <div class="flex items-center gap-2 flex-shrink-0">
+                  <!-- 主操作：打开该记录对应的结果（复用解析流程展示视频信息/总结），原 URL 作为次要入口 -->
+                  <button
+                    @click="$emit('replay', item.url)"
+                    class="text-xs text-primary font-medium hover:underline cursor-pointer"
+                  >打开</button>
                   <a
                     :href="item.url"
                     target="_blank"
                     rel="noopener noreferrer"
                     class="text-xs text-text-secondary hover:text-primary transition-colors"
-                  >打开</a>
-                  <button
-                    @click="$emit('replay', item.url)"
-                    class="text-xs text-primary font-medium hover:underline cursor-pointer"
-                  >解析</button>
+                  >原链接</a>
                 </div>
               </li>
             </ul>
           </div>
         </div>
-      </div>
-    </div>
-  </Teleport>
+  </BaseModal>
 </template>
 
 <script setup>
@@ -150,6 +146,9 @@ import { ref, computed, watch } from 'vue'
 import { fetchMe } from '../api/auth'
 import { getOrders } from '../api/payment'
 import { getHistory } from '../api/history'
+import { apiErrorMessage } from '../utils/error.js'
+import { formatDate, formatDateTime } from '../utils/date.js'
+import BaseModal from './BaseModal.vue'
 
 const props = defineProps({
   visible: Boolean,
@@ -188,8 +187,7 @@ async function load() {
     history.value = records || []
     emit('updated', me)
   } catch (err) {
-    const msg = err.response?.data?.detail || err.message || '加载失败'
-    error.value = typeof msg === 'string' ? msg : '加载失败'
+    error.value = apiErrorMessage(err, '加载失败')
   } finally {
     loading.value = false
   }
@@ -248,38 +246,5 @@ function formatAmount(order) {
   const amount = typeof order.amount === 'number' ? order.amount / 100 : 0
   return `${symbol}${amount.toFixed(2).replace(/\.?0+$/, '')}`
 }
-
-// SQLite 的 datetime('now') 返回 UTC 且不带时区，补上 Z 才能按本地时间展示
-function toDate(value) {
-  if (!value) return null
-  const normalized = value.includes('T') ? value : value.replace(' ', 'T') + 'Z'
-  const date = new Date(normalized)
-  return Number.isNaN(date.getTime()) ? null : date
-}
-
-function pad(n) {
-  return String(n).padStart(2, '0')
-}
-
-function formatDate(value) {
-  const d = toDate(value)
-  if (!d) return ''
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-}
-
-function formatDateTime(value) {
-  const d = toDate(value)
-  if (!d) return ''
-  return `${formatDate(value)} ${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
 </script>
 
-<style scoped>
-@keyframes modal-in {
-  from { opacity: 0; transform: scale(0.95) translateY(10px); }
-  to { opacity: 1; transform: scale(1) translateY(0); }
-}
-.animate-modal-in {
-  animation: modal-in 0.2s ease-out;
-}
-</style>
