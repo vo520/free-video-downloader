@@ -42,7 +42,7 @@
               inputmode="url"
               :placeholder="placeholder"
               :class="[
-                'w-full h-13 sm:h-14 pl-12 pr-4 rounded-full sm:rounded-r-none bg-white text-base text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 transition-all shadow-sm',
+                'w-full h-13 sm:h-14 pl-12 pr-12 sm:pr-4 rounded-full sm:rounded-r-none bg-white text-base text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 transition-all shadow-sm',
                 error
                   ? 'border-2 border-red-400 focus:border-red-500 focus:ring-red-500/20'
                   : 'border border-border focus:border-primary focus:ring-primary/30'
