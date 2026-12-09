@@ -1,6 +1,7 @@
 import os
 import asyncio
 import html
+import json
 import logging
 import threading
 import time
@@ -11,9 +12,12 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
@@ -62,12 +66,26 @@ def _purge_stale_downloads(max_age: float = _STALE_DOWNLOAD_SECONDS) -> None:
             continue
 
 
+async def _progress_sweeper() -> None:
+    """每分钟清扫过期进度条目，避免注册表无限增长"""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            _progress_sweep()
+        except Exception:
+            logger.exception("[Download] 进度注册表清扫失败")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     # 启动时也清理一次：进程非正常退出时残留的临时文件不会被回收
     _clear_download_dir()
+    with _progress_lock:
+        _download_progress.clear()
+    sweeper = asyncio.create_task(_progress_sweeper())
     yield
+    sweeper.cancel()
     _clear_download_dir()
     # 回收专用线程池，避免残留线程拖住退出
     shutdown_executors()
@@ -298,7 +316,7 @@ def _make_progress_cb(pt: str):
     return _cb
 
 
-def _require_same_site(request: Request) -> None:
+def _require_same_site(request: Request, *, allow_non_navigation: bool = False) -> None:
     """GET 下载会被 <img>/<script> 等跨站资源触发，用 Fetch Metadata 拦截非导航请求"""
     site = request.headers.get("sec-fetch-site", "").lower()
     dest = request.headers.get("sec-fetch-dest", "").lower()
@@ -307,9 +325,11 @@ def _require_same_site(request: Request) -> None:
         if site == "cross-site":
             raise HTTPException(status_code=403, detail="禁止跨站调用下载接口")
         # 附件下载落在隐藏 iframe 里时也是一次导航（dest=iframe、mode=navigate），
-        # 批量下载依赖该通道；只放行同站导航，图片/脚本/字体等隐蔽通道仍然拦截
+        # 批量下载依赖该通道；只放行同站导航，图片/脚本/字体等隐蔽通道仍然拦截。
+        # EventSource 请求（dest=empty、mode=cors）不是导航，由调用方通过
+        # allow_non_navigation 放行；跨站已在上面统一 403 拦截
         is_navigation = mode == "navigate" and dest in {"document", "iframe", "frame", ""}
-        if not is_navigation:
+        if not allow_non_navigation and not is_navigation:
             raise HTTPException(status_code=403, detail="禁止非导航方式调用下载接口")
         return
 
@@ -460,6 +480,66 @@ async def download_video_get(
             "success": False,
             "error": "下载失败，请稍后再试"
         })
+
+
+async def _progress_guard(request: Request) -> None:
+    """进度端点前置校验：放在 Depends 里执行，HTTPException 才能正常转成状态码
+    （在 generator 体内抛出会被 SSE TaskGroup 包成 ExceptionGroup）"""
+    _require_same_site(request, allow_non_navigation=True)
+    _check_download_rate(request)
+
+
+@app.get("/api/download/progress", response_class=EventSourceResponse)
+async def download_progress(
+    _guard: Annotated[None, Depends(_progress_guard)],
+    pt: str = Query(
+        ...,
+        max_length=64,
+        pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        description="进度token",
+    ),
+):
+    """旁路进度流：前端生成 pt，与原生下载请求通过注册表关联"""
+    async for event in _progress_stream(pt):
+        yield event
+
+
+async def _progress_stream(pt: str):
+    # 下载请求与本流几乎同时发出，给 5s 宽限等待注册；超时视为无效 token
+    entry = None
+    for _ in range(25):
+        entry = _progress_snapshot(pt)
+        if entry:
+            break
+        await asyncio.sleep(0.2)
+    if not entry:
+        yield ServerSentEvent(
+            raw_data=json.dumps({"stage": "error", "message": "进度不存在或已过期"}, ensure_ascii=False),
+            event="progress",
+        )
+        return
+    last_payload, last_sent = "", 0.0
+    while True:
+        payload = json.dumps(
+            {k: entry.get(k) for k in ("stage", "percent", "message", "filename")},
+            ensure_ascii=False,
+        )
+        now = time.monotonic()
+        # 内容变化才推送；另每 15s 重发一次心跳，前端据此判断流还活着
+        if payload != last_payload or now - last_sent >= 15:
+            yield ServerSentEvent(raw_data=payload, event="progress")
+            last_payload, last_sent = payload, now
+        if entry["stage"] in ("done", "error"):
+            return
+        await asyncio.sleep(0.5)
+        entry = _progress_snapshot(pt)
+        if entry is None:
+            # 条目被清扫（非终态超时）：下载已死，报错收口
+            yield ServerSentEvent(
+                raw_data=json.dumps({"stage": "error", "message": "进度已过期"}, ensure_ascii=False),
+                event="progress",
+            )
+            return
 
 
 @app.post("/api/direct-url")
