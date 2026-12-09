@@ -75,7 +75,9 @@
 <script setup>
 import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import DOMPurify from 'dompurify'
-import { Transformer } from 'markmap-lib'
+// 只做 Markdown → 树的转换：AI 生成的导图仅含标题层级，用不到 katex/highlight.js/yaml
+// 等内置插件，改用 no-plugins 入口可显著减小该异步块的体积
+import { Transformer } from 'markmap-lib/no-plugins'
 import { Markmap } from 'markmap-view'
 import { triggerDownload, getSafeFilename } from '../../utils/download.js'
 import { toast } from '../../utils/toast.js'
