@@ -75,18 +75,8 @@
       </div>
     </Teleport>
 
-    <!-- 下载发起提示：服务端准备文件期间给出反馈，避免用户反复点击 -->
-    <Teleport to="body">
-      <div v-if="downloadNotice" class="fixed bottom-8 left-1/2 -translate-x-1/2 z-[200] animate-toast-in">
-        <div class="flex items-center gap-3 px-5 py-3 rounded-2xl shadow-xl border bg-blue-50 border-blue-200 text-blue-800">
-          <svg class="w-5 h-5 text-blue-500 animate-spin flex-shrink-0" fill="none" viewBox="0 0 24 24">
-            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
-          </svg>
-          <span class="font-medium text-sm">{{ downloadNotice }}</span>
-        </div>
-      </div>
-    </Teleport>
+    <!-- 下载进度浮层：SSE 旁路流驱动，展示准备/下载/合并三态 -->
+    <DownloadProgress :tasks="downloadTasks" @dismiss="removeTask" />
 
     <AuthModal
       :visible="authModalVisible"
@@ -109,7 +99,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import AppHeader from './components/AppHeader.vue'
 import HeroSection from './components/HeroSection.vue'
 import FeatureSection from './components/FeatureSection.vue'
@@ -121,6 +111,7 @@ import AppFooter from './components/AppFooter.vue'
 import AuthModal from './components/AuthModal.vue'
 import UserCenterModal from './components/UserCenterModal.vue'
 import BatchDownloadModal from './components/BatchDownloadModal.vue'
+import DownloadProgress from './components/DownloadProgress.vue'
 // 视频信息与 AI 总结仅在解析成功后挂载，拆成异步块，避免 markmap/marked 等大依赖进入首屏
 const VideoResult = defineAsyncComponent(() => import('./components/VideoResult.vue'))
 const VideoSummary = defineAsyncComponent(() => import('./components/VideoSummary.vue'))
@@ -151,7 +142,12 @@ onMounted(() => {
   restoreUser()
   checkPaymentResult()
 })
-onBeforeUnmount(() => { document.removeEventListener('keydown', onKeyDown); clearTimeout(downloadNoticeTimer) })
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onKeyDown)
+  progressStreams.forEach(es => es.close())
+  progressStreams.clear()
+  downloadTasks.forEach(t => clearTimeout(t.armTimer))
+})
 
 // ===== 用户状态管理 =====
 const currentUser = ref(null)
@@ -367,10 +363,66 @@ function handleReplayHistory(url) {
   handleParse(url)
 }
 
-// ===== 下载发起提示 =====
-const downloadNotice = ref('')
-let downloadNoticeTimer = null
+// ===== 下载进度（SSE 旁路流：文件仍走浏览器原生下载） =====
+const downloadTasks = reactive([])
+const progressStreams = new Map()
+let downloadTaskSeq = 0
 let lastDownloadAt = {}
+
+function removeTask(id) {
+  const i = downloadTasks.findIndex(t => t.id === id)
+  if (i >= 0) downloadTasks.splice(i, 1)
+}
+
+function settleTask(t, status, message) {
+  if (t.settled) return
+  t.settled = true
+  t.status = status
+  if (message) t.message = message
+  clearTimeout(t.armTimer)
+  progressStreams.get(t.id)?.close()
+  progressStreams.delete(t.id)
+  // 终态卡片停留 5s 后自动消失
+  setTimeout(() => removeTask(t.id), 5000)
+}
+
+function startDownloadProgress(pt, fallbackTitle) {
+  const t = reactive({
+    id: `${pt}-${++downloadTaskSeq}`,
+    pt,
+    stage: 'preparing',
+    percent: 0,
+    determinate: false,
+    message: '',
+    title: fallbackTitle,
+    status: 'active',
+    settled: false,
+    armTimer: null,
+  })
+  downloadTasks.push(t)
+  // 60s 无任何事件视为流已死：报错收口，避免卡片永久转圈
+  const arm = () => {
+    clearTimeout(t.armTimer)
+    t.armTimer = setTimeout(() => settleTask(t, 'failed', '进度连接中断'), 60000)
+  }
+  arm()
+  const es = new EventSource(`/api/download/progress?pt=${encodeURIComponent(pt)}`)
+  progressStreams.set(t.id, es)
+  es.addEventListener('progress', (ev) => {
+    arm()
+    let data
+    try { data = JSON.parse(ev.data) } catch { return }
+    if (data.stage) t.stage = data.stage
+    if (typeof data.percent === 'number') { t.percent = data.percent; t.determinate = true }
+    if (data.message) t.message = data.message
+    if (data.stage === 'done') settleTask(t, 'success')
+    else if (data.stage === 'error') settleTask(t, 'failed', data.message)
+  })
+  es.onerror = () => {
+    // 正常终态已在 settle 中关流；走到这里说明连接异常断开
+    settleTask(t, 'failed', '进度连接中断')
+  }
+}
 
 function handleDownload(formatId) {
   if (!formatId) return
@@ -383,7 +435,10 @@ function handleDownload(formatId) {
   if (isLoggedIn()) {
     addHistory('download', currentUrl.value, videoData.value?.title || '').catch(() => {})
   }
-  const params = new URLSearchParams({ url: currentUrl.value, format_id: formatId })
+  const pt = crypto.randomUUID()
+  const params = new URLSearchParams({ url: currentUrl.value, format_id: formatId, pt })
+  // 先开进度流再触发下载：注册表会给未注册 pt 5s 宽限，顺序安全
+  startDownloadProgress(pt, videoData.value?.title || '')
   // 交给浏览器原生下载，避免把整段视频读入前端内存
   const a = document.createElement('a')
   a.href = `/api/download?${params.toString()}`
@@ -393,10 +448,6 @@ function handleDownload(formatId) {
   document.body.appendChild(a)
   a.click()
   a.remove()
-
-  downloadNotice.value = '已开始准备下载，文件较大时需要等待片刻，请勿重复点击'
-  clearTimeout(downloadNoticeTimer)
-  downloadNoticeTimer = setTimeout(() => { downloadNotice.value = '' }, 10000)
 }
 </script>
 
