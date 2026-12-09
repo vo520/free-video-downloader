@@ -287,6 +287,17 @@ def _progress_sweep(now: float | None = None) -> None:
                 _download_progress.pop(k, None)
 
 
+def _make_progress_cb(pt: str):
+    """把 yt-dlp 线程里的进度回调桥接到注册表；无 pt 时不注册回调"""
+    if not pt:
+        return None
+
+    def _cb(stage: str, percent: int | None = None) -> None:
+        _progress_update(pt, stage, percent)
+
+    return _cb
+
+
 def _require_same_site(request: Request) -> None:
     """GET 下载会被 <img>/<script> 等跨站资源触发，用 Fetch Metadata 拦截非导航请求"""
     site = request.headers.get("sec-fetch-site", "").lower()
@@ -328,7 +339,7 @@ def _download_dir_size() -> int:
     return total
 
 
-async def _prepare_download(url: str, format_id: str) -> tuple[str, str]:
+async def _prepare_download(url: str, format_id: str, progress_cb=None) -> tuple[str, str]:
     """下载到服务端临时目录，返回 (文件路径, 下载文件名)"""
     global _inflight_download_bytes
     url = extract_first_url(url)
@@ -363,10 +374,14 @@ async def _prepare_download(url: str, format_id: str) -> tuple[str, str]:
             await asyncio.sleep(1.0)
         try:
             if is_douyin_url(url):
+                # 抖音解析器没有 yt-dlp hooks，手动推进到 downloading 阶段
+                if progress_cb is not None:
+                    progress_cb("downloading", None)
                 mode = "audio" if format_id == "douyin_audio" else "video"
                 result = await run_media(douyin_parser.download, url, mode)
             else:
-                result = await run_media(downloader.download_video, url, format_id)
+                # run_media 只支持位置参数，progress_cb 按位置传入
+                result = await run_media(downloader.download_video, url, format_id, progress_cb)
         finally:
             with _inflight_lock:
                 _inflight_download_bytes = max(0, _inflight_download_bytes - _DOWNLOAD_RESERVE_BYTES)
@@ -403,12 +418,25 @@ async def download_video_get(
     request: Request,
     url: str = Query(..., max_length=2048, description="视频链接"),
     format_id: str = Query("bestvideo+bestaudio/best", max_length=64, description="格式ID"),
+    pt: str = Query(
+        "",
+        max_length=64,
+        pattern=r"^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$",
+        description="进度token（前端生成的 uuid）",
+    ),
 ):
     """GET 版下载接口，供浏览器原生下载（避免前端把整段视频读入内存）"""
+    if pt:
+        # 先登记再做校验：限流/同源失败也要把错误推给进度流
+        _progress_register(pt)
     try:
         _require_same_site(request)
         _check_download_rate(request)
-        filepath, filename = await _prepare_download(url, format_id)
+        filepath, filename = await _prepare_download(url, format_id, progress_cb=_make_progress_cb(pt))
+        if pt:
+            # 文件就绪、响应开始传输：sending 随后立即 done（传输由浏览器接管）
+            _progress_update(pt, "sending", 100)
+            _progress_update(pt, "done", 100, filename=filename)
         return FileResponse(
             path=filepath,
             filename=filename,
@@ -416,12 +444,16 @@ async def download_video_get(
             background=BackgroundTask(_remove_temp_file, filepath),
         )
     except HTTPException as e:
+        if pt:
+            _progress_update(pt, "error", message=_http_error_message(e) or "下载失败，请稍后再试")
         # 浏览器导航下载失败时返回可读的错误页，接口调用保持 JSON
         if _wants_html_error(request):
             return _download_error_page(e.status_code, _http_error_message(e))
         raise
     except Exception as e:
         logger.warning("[Download] 下载失败: %s", e)
+        if pt:
+            _progress_update(pt, "error", message="下载失败，请稍后再试")
         if _wants_html_error(request):
             return _download_error_page(400, "下载失败，请稍后再试")
         raise HTTPException(status_code=400, detail={

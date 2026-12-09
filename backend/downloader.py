@@ -33,6 +33,16 @@ _COMMON_YDL_OPTS = {
 }
 
 
+def _hook_percent(d: dict) -> Optional[int]:
+    """由 yt-dlp 进度信息换算百分比；总大小未知时返回 None（前端显示不确定进度）"""
+    total = d.get("total_bytes") or d.get("total_bytes_estimate")
+    if not total or total <= 0:
+        return None
+    done = d.get("downloaded_bytes") or 0
+    # 封顶 99：100% 留给 sending/done 终态
+    return min(99, int(done * 100 / total))
+
+
 class VideoDownloader:
     """yt-dlp 封装层，提供视频解析、下载、直链获取能力"""
 
@@ -188,7 +198,7 @@ class VideoDownloader:
 
         return results[:15]
 
-    def download_video(self, url: str, format_id: str) -> dict:
+    def download_video(self, url: str, format_id: str, progress_cb=None) -> dict:
         """下载视频到服务器临时目录，返回文件路径和元数据"""
         if not self.has_ffmpeg and "+" in format_id:
             format_id = "best"
@@ -196,17 +206,29 @@ class VideoDownloader:
         # 每次下载使用唯一文件名，避免并发同名冲突，也便于响应结束后安全删除
         token = uuid.uuid4().hex[:8]
 
+        def _report(d):
+            _check_size(d)
+            if progress_cb is not None:
+                progress_cb("downloading", _hook_percent(d))
+
         def _check_size(d):
             if (d.get("downloaded_bytes") or 0) > DOWNLOAD_MAX_BYTES:
                 raise ValueError("文件超过 2GB 大小上限")
+
+        def _pp(d):
+            # 合流/转码开始时进入 muxing 阶段（postprocessor_hooks 的 started 状态）
+            if progress_cb is not None and d.get("status") == "started":
+                progress_cb("muxing", None)
 
         ydl_opts = {
             **_COMMON_YDL_OPTS,
             "format": format_id,
             "outtmpl": os.path.join(self.DOWNLOAD_DIR, f"%(title).80s-%(id)s-{token}.%(ext)s"),
             "max_filesize": DOWNLOAD_MAX_BYTES,
-            "progress_hooks": [_check_size],
+            "progress_hooks": [_report],
         }
+        if progress_cb is not None:
+            ydl_opts["postprocessor_hooks"] = [_pp]
 
         if self.has_ffmpeg:
             ydl_opts["ffmpeg_location"] = self.ffmpeg_path
